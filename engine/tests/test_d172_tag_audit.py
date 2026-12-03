@@ -298,6 +298,35 @@ def test_run_audit_students_filter(ws):
     assert [r["name"] for r in rep["students"]] == ["李四"]
 
 
+def test_run_audit_reports_stale_snapshot_but_still_uses_it(ws):
+    """D239：快照过期时仍以快照为审计依据，但必须把 stale/diff 写进报告。
+
+    这是教师实测「刚做好的作业纸却大量 tag 对不齐」的关键诊断信息：
+    实际卷面按新 roster 打印，而 audit 仍拿旧快照比对。
+    """
+    from assist.files import roster_io
+    from assist.grading import snapshots as S
+    _write_tr(ws, "张三", BASE_QS)
+    S.write_tags_snapshot(ws, CLASS, PACK,
+                          [{"name": "张三", "number": "1", "tag": "基础"}])
+    roster_io.write_roster(ws, CLASS,
+                           [{"name": "张三", "number": "1", "tag": "提高"}])
+    rep = T.run_audit(ws, class_dir=CLASS, pack_id=PACK, pads=PADS)
+    row = rep["students"][0]
+    # 审计基准仍是冻结快照（可复现），不是当前 roster
+    assert row["rosterTag"] == "基础"
+    assert row["currentRosterTag"] == "提高"
+    assert row["rosterTagSource"] == "snapshot"
+    assert rep["snapshot"]["present"] is True
+    assert rep["snapshot"]["generatedAt"]
+    assert rep["snapshot"]["path"].endswith(f"roster-tags/{PACK}.json")
+    assert row["rosterFallbackReason"] == ""
+    assert rep["snapshotDiff"]["stale"] is True
+    assert rep["snapshotDiff"]["counts"]["tagChanged"] == 1
+    assert rep["snapshotDiff"]["tagChanged"][0]["from"] == "基础"
+    assert rep["snapshotDiff"]["tagChanged"][0]["to"] == "提高"
+
+
 def test_run_audit_history_appended(ws):
     _write_tr(ws, "张三", BASE_QS)
     T.run_audit(ws, class_dir=CLASS, pack_id=PACK, pads=PADS)

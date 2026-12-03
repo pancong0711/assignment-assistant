@@ -953,6 +953,8 @@ export interface AuditStudentRow {
   rosterTag: string | null
   currentRosterTag?: string | null
   rosterTagSource?: string
+  /** D239：回落到当前 roster 的原因（空串 = 本行确实用了包快照） */
+  rosterFallbackReason?: string
   linkMissing?: number[]
   auditTag: string | null
   auditPadId?: string | null
@@ -984,6 +986,18 @@ export interface TagAuditReport {
   engine?: string
   generatedAt?: string
   rosterTagSource?: string
+  /** D239：审计依据快照的新鲜度/覆盖诊断 */
+  snapshotMissing?: boolean
+  snapshot?: { present?: boolean; missing?: boolean; generatedAt?: string
+    source?: string; count?: number; path?: string; error?: string
+    lookup?: { classDir?: string; packId?: string } }
+  snapshotDiff?: { ok?: boolean; changed?: boolean; stale?: boolean
+    added?: Array<{ number?: string; name?: string }>
+    removed?: Array<{ number?: string; name?: string }>
+    tagChanged?: Array<{ number?: string; name?: string; from?: string; to?: string }>
+    counts?: { added?: number; removed?: number; tagChanged?: number; total?: number }
+    error?: string }
+  snapshotFallbackToCurrentRoster?: string[]
   papers?: Array<{ padId: string; tag: string; questionCount: number }>
   students?: AuditStudentRow[]
   skippedNotTranscribed?: Array<{ name: string; reason: string }>

@@ -601,6 +601,15 @@ def run_audit(ws, *, class_dir: str, pack_id: str, pads: "list[dict] | None" = N
     cur = read_roster_file(Path(ws).resolve(), class_dir)
     cur_by_name = {str(s.get("name")): str(s.get("tag") or "")
                    for s in (cur.get("students") or [])} if cur.get("ok") else {}
+    # D239：把「审计依据快照」自身的新鲜度也写进报告。审计仍以冻结快照为准
+    # （否则历史不可复现），但如果快照与当前 roster 已不一致，前端必须明确提示，
+    # 避免教师把“快照过期”误读成“审计算法把 tag 判错”。
+    snap_diff: dict = {}
+    if snap.get("ok"):
+        try:
+            snap_diff = S.diff_against_roster(ws, class_dir, pack_id)
+        except Exception as exc:  # noqa: BLE001 —— 诊断信息失败不影响审计
+            snap_diff = {"ok": False, "error": str(exc)[:200]}
 
     tdir = class_root / "grading" / pack_id / "transcripts"
     files = sorted(tdir.glob("[!_]*.json")) if tdir.is_dir() else []
@@ -619,6 +628,15 @@ def run_audit(ws, *, class_dir: str, pack_id: str, pads: "list[dict] | None" = N
                             current_roster_tag=cur_by_name.get(name),
                             cfg=cfg)
         row["name"] = name
+        # 审计口径排障：明确“为什么这一行走的是 current-roster”。
+        # 这不是让审计改用当前 roster，而是把回落事实落到行级字段，避免
+        # 顶层写着 snapshot、个别行却悄悄换了基准。
+        if not snap.get("ok"):
+            row["rosterFallbackReason"] = "该作业包没有可读的 roster-tags 快照"
+        elif name not in snap_by_name:
+            row["rosterFallbackReason"] = "该学生不在本包快照中"
+        else:
+            row["rosterFallbackReason"] = ""
         rows.append(row)
 
     # 教师 N2：未转写 → 不可审核，单列（**不混入 unknown**）
@@ -661,13 +679,38 @@ def run_audit(ws, *, class_dir: str, pack_id: str, pads: "list[dict] | None" = N
             rep_hint = "转写里有题干、作业纸也有题目，但相似度全部偏低（可调低 minScore 查看）"
     else:
         rep_hint = ""
+    snapshot_meta = {
+        "present": bool(snap.get("ok")),
+        "missing": bool(snap.get("missing")),
+        "generatedAt": str(snap.get("generatedAt") or "") if snap.get("ok") else "",
+        "source": str(snap.get("source") or "") if snap.get("ok") else "",
+        "count": len(snap.get("students") or []) if snap.get("ok") else 0,
+        # 明确写出本次实际查找的路径，便于教师核对“是不是找错目录/packId”。
+        "path": str(snap.get("path") or ""),
+        "error": str(snap.get("error") or ""),
+        "lookup": {"classDir": str(class_dir).strip().strip("/"), "packId": pack_id},
+    }
+    snapshot_diff_counts = {
+        "added": len(snap_diff.get("added") or []) if snap_diff.get("ok") else 0,
+        "removed": len(snap_diff.get("removed") or []) if snap_diff.get("ok") else 0,
+        "tagChanged": len(snap_diff.get("tagChanged") or []) if snap_diff.get("ok") else 0,
+    }
+    snapshot_diff_counts["total"] = sum(snapshot_diff_counts.values())
+    # 个别学生不在快照里时 audit_student 会回落 current-roster；UI 要能看见这个
+    # 混合口径，不能只看顶层 rosterTagSource。
+    snapshot_fallback = [r["name"] for r in rows
+                         if str(r.get("rosterTagSource") or "") == "current-roster"]
     rep = {
         "ok": True, "packId": pack_id, "hint": rep_hint, "classDir": str(class_dir).strip().strip("/"),
         "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
         "engine": ENGINE_VER,
         "submittedSource": "students.json",
-        "rosterTagSource": "snapshot" if snap_by_name else "current-roster",
+        "rosterTagSource": "snapshot" if snap.get("ok") else "current-roster",
         "snapshotMissing": bool(snap.get("missing")),
+        "snapshot": snapshot_meta,
+        "snapshotDiff": {**snap_diff, "counts": snapshot_diff_counts,
+                         "stale": bool(snap_diff.get("changed"))},
+        "snapshotFallbackToCurrentRoster": snapshot_fallback,
         "papers": [{"padId": p["padId"], "tag": p["tag"],
                     "questionCount": len(p["questions"])} for p in papers],
         # 诊断：这些作业纸解析不出题目（题库缺 manifest / items 为空 / 合成题未生成）

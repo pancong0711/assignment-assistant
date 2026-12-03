@@ -275,7 +275,7 @@ const snapshotBusy = ref(false)
 const snapshotPackOptions = computed(() =>
   (packStore.packs || []).map((p) => ({ id: p.id, name: (p as any).name || p.id })))
 
-async function freezeSnapshotIfChosen() {
+async function freezeSnapshotIfChosen(force = false) {
   const pid = String(snapshotPackId.value || '').trim()
   const cd = activeClassDir.value
   if (!pid || !cd) return
@@ -285,16 +285,30 @@ async function freezeSnapshotIfChosen() {
       classDir: cd, packId: pid,
       students: roster.students.map((x) => ({
         number: x.number, name: x.name, tag: x.tag })),
-      source: 'recompute-tags',
+      source: force ? 'manual-refresh' : 'recompute-tags',
+      force,
     })
     snapshotMsg.value = r?.ok
-      ? (r.created
-          ? `✅ 已冻结「${pid}」的学生→tag 快照（${r.count} 人）`
-          : `ℹ 「${pid}」快照已存在，未覆盖（${r.skipped || ''}）。如需更新请用「刷新快照」`)
+      ? (force
+          ? `✅ 已用当前名单刷新「${pid}」的学生→tag 快照（${r.count} 人）`
+          : (r.created
+              ? `✅ 已冻结「${pid}」的学生→tag 快照（${r.count} 人）`
+              : `ℹ 「${pid}」快照已存在，未覆盖（${r.skipped || ''}）。如需更新请点「刷新快照」`))
       : `❌ 快照写入失败：${r?.error || '未知错误'}`
   } catch (e) {
     snapshotMsg.value = `快照写入失败：${String((e as Error).message || e)}`
   } finally { snapshotBusy.value = false }
+}
+
+/** D239：教师显式刷新某包快照。覆盖前引擎会自动存 `roster-tags/_history/` 副本；
+ *  但这一步会改变该包后续审计/批阅的依据，必须二次确认。 */
+async function refreshSnapshot() {
+  const pid = String(snapshotPackId.value || '').trim()
+  if (!pid) return
+  if (!confirm(`用当前名单的 tag 覆盖「${pid}」已冻结的 roster 快照？\n\n`
+    + '这只应在本包尚未批阅，或教师确认要按新 tag 重做时使用。\n'
+    + '覆盖前会自动保留历史副本，可在批阅页「整包撤销」。继续？')) return
+  await freezeSnapshotIfChosen(true)
 }
 
 /** D170-T8：选择了作业包就**立即**冻结快照（不等"写回"）。
@@ -1157,6 +1171,9 @@ const nonTranslationRatios = computed(() => roster.ratios.filter((g) => g.tag !=
             <option v-for="p in snapshotPackOptions" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
         </label>
+        <button v-if="snapshotPackId" class="btn" :disabled="snapshotBusy"
+                title="用当前名单覆盖该包的 roster-tags 快照（会先存历史副本；已批阅的包慎用）"
+                @click="refreshSnapshot">🔄 刷新快照</button>
         <button class="btn" :disabled="exportDisabled" @click="saveToWorkspace" v-if="dirHandle">💾 写回 workspace roster/</button>
       </p>
       <p v-if="snapshotMsg || snapshotBusy" class="hint" style="margin:0 0 4px">

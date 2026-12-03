@@ -408,7 +408,38 @@ const auditRow = ref<Record<string, any>>({})   // name -> audit row
 const auditDetail = ref<any>(null)               // 当前打开明细的学生
 const auditChecked = ref<Record<string, boolean>>({})  // 批量应用勾选
 const auditMeta = ref<{ generatedAt?: string; engine?: string; rosterTagSource?: string
+  snapshotMissing?: boolean
+  snapshot?: { present?: boolean; missing?: boolean; generatedAt?: string; source?: string; count?: number
+    path?: string; error?: string; lookup?: { classDir?: string; packId?: string } }
+  snapshotDiff?: { ok?: boolean; changed?: boolean; stale?: boolean
+    added?: any[]; removed?: any[]; tagChanged?: any[]
+    counts?: { added?: number; removed?: number; tagChanged?: number; total?: number } }
+  snapshotFallbackToCurrentRoster?: string[]
   skipped?: Array<{ name: string; reason: string }> } | null>(null)
+
+/** D239：快照与当前 roster 的差异摘要。审计仍用快照（可复现），但过期快照必须提示。 */
+const auditSnapshotWarning = computed(() => {
+  const m = auditMeta.value
+  if (!m) return ''
+  const d = m.snapshotDiff || {}
+  const n = Number(d.counts?.total || 0)
+  if (d.stale || n > 0) {
+    const c = d.counts || {}
+    return `⚠ 审计依据的包快照已过期：与当前 roster 有 ${n} 处不一致`
+      + `（tag 变更 ${c.tagChanged || 0}、新增 ${c.added || 0}、移除 ${c.removed || 0}）`
+      + `；本次仍按冻结快照比对。请到「班级与标签」刷新该包快照后重跑审计。`
+  }
+  if (m.snapshotMissing || m.rosterTagSource !== 'snapshot') {
+    const p = m.snapshot?.path ? `（查找路径：${m.snapshot.path}）` : ''
+    return `⚠ 未找到本作业包的 roster 快照${p}，本次审计回落到当前 roster；结果可能随名单变化。`
+  }
+  const fb = m.snapshotFallbackToCurrentRoster || []
+  if (fb.length) {
+    return `⚠ 有 ${fb.length} 名学生不在包快照中，已回落到当前 roster：${fb.slice(0, 8).join('、')}`
+      + (fb.length > 8 ? '…' : '')
+  }
+  return ''
+})
 
 /** 审计候选集 = **当前作业包内**的作业纸（教师 D2：不跨包）。
  *
@@ -443,6 +474,10 @@ async function loadAudit() {
     auditRow.value = m
     auditMeta.value = { generatedAt: r.generatedAt, engine: r.engine,
                         rosterTagSource: r.rosterTagSource,
+                        snapshotMissing: r.snapshotMissing,
+                        snapshot: r.snapshot,
+                        snapshotDiff: r.snapshotDiff,
+                        snapshotFallbackToCurrentRoster: r.snapshotFallbackToCurrentRoster,
                         skipped: r.skippedNotTranscribed }
   } catch { auditRow.value = {} }
 }
@@ -1972,6 +2007,11 @@ onMounted(async () => {
         </span>
       </div>
 
+      <p v-if="auditMeta?.generatedAt && auditSnapshotWarning" class="audit-warn"
+         style="margin:2px 0 6px">
+        {{ auditSnapshotWarning }}
+      </p>
+
       <!-- D216：程序对齐汇总（纯本地，不花 token） -->
       <p v-if="alignSummary.total" class="hint" style="margin:4px 0"
          :style="alignSummary.mismatch ? 'color:#b45309' : 'color:var(--c-muted)'">
@@ -2495,6 +2535,7 @@ onMounted(async () => {
               <td>{{ auditDetail.rosterTag ?? '—' }}
                 <span class="hint" style="display:block;font-size:11px">
                   {{ auditDetail.rosterTagSource === 'snapshot' ? '包快照（冻结）' : '当前 roster' }}
+                  <template v-if="auditDetail.rosterFallbackReason">（{{ auditDetail.rosterFallbackReason }}）</template>
                 </span>
               </td>
               <td>{{ auditDetail.currentRosterTag ?? '—' }}</td>
