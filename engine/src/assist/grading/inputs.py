@@ -21,6 +21,8 @@ import json
 import time
 from pathlib import Path
 
+from loguru import logger
+
 ROSTER_EXTS = (".xlsx", ".xls")
 
 
@@ -152,11 +154,25 @@ def review_dir_for(class_id: str, work_id: str) -> Path:
     return layout.pages_dir() / "review" / str(class_id) / str(work_id)
 
 
+def _answer_owner(fname: str) -> "str | None":
+    """作答图文件名 → 学生名（仅用于**归属校验/自愈**，权威仍是 manifest）。"""
+    got = _parse_filename_student(fname)
+    return str(got["name"]).strip() if got else None
+
+
 def read_review_students(class_id: str, work_id: str) -> tuple[Path, list[dict]]:
     """读批阅下载清单：返回 (目录, [{name, workAnswerId, status, images:[abs], score}])。
 
     D234：`status` 是平台提交状态（如“已交/待批阅/补交”），必须原样保留到 plan；
     后续评阅由 Python 按它判断是否补交扣分，AI 不参与该判断。
+
+    D239：manifest 的 `images[]` 也可能被旧版本/并发下载写串。作答图文件名是
+    `{学生}_{班级}+{作业}_pNN.ext`（确定性生成），所以这里按文件名 owner 做
+    **一致性过滤**：
+      - manifest 里归属错误的学生图片 → 丢弃；
+      - 某生 manifest 图片全部失效、但目录里确实有该生命名图片 → 按文件名恢复；
+      - 非规范旧文件名/人工文件仍按 manifest 保留，不误删。
+    这样 AI plan 不会把 A 的图装进 B。
     """
     d = review_dir_for(class_id, work_id)
     man = d / "students.json"
@@ -167,18 +183,44 @@ def read_review_students(class_id: str, work_id: str) -> tuple[Path, list[dict]]
     except Exception:  # noqa: BLE001
         return d, []
     students = data.get("students") if isinstance(data, dict) else None
+    # 目录中实际存在的作答图，按文件名 owner 分组（排除评语图）。
+    by_owner: dict[str, list[str]] = {}
+    if d.is_dir():
+        for f in sorted(d.iterdir()):
+            if not f.is_file() or "_comment" in f.name:
+                continue
+            owner = _answer_owner(f.name)
+            if owner:
+                by_owner.setdefault(owner, []).append(str(f))
     out: list[dict] = []
+    dropped = 0
+    restored = 0
     for s in (students or []):
         if not isinstance(s, dict) or not s.get("name"):
             continue
-        imgs = []
+        nm = str(s["name"]).strip()
+        manifest_imgs: list[str] = []
         for name in (s.get("images") or []):
             p = d / str(name)
-            if p.is_file():
-                imgs.append(str(p))
-        out.append({"name": str(s["name"]), "workAnswerId": str(s.get("workAnswerId") or ""),
+            if not p.is_file():
+                continue
+            owner = _answer_owner(str(name))
+            # 规范文件名但 owner 不是本生 → 明确写串，丢弃；旧名/不可解析 → 保留。
+            if owner is not None and owner != nm:
+                dropped += 1
+                continue
+            manifest_imgs.append(str(p))
+        imgs = manifest_imgs
+        if not imgs and by_owner.get(nm):
+            # manifest 该生完全失效时，用确定性文件名恢复他真正拥有的图片。
+            imgs = list(by_owner[nm])
+            restored += 1
+        out.append({"name": nm, "workAnswerId": str(s.get("workAnswerId") or ""),
                     "status": str(s.get("status") or "").strip(),
                     "images": imgs, "score": s.get("score") or ""})
+    if dropped or restored:
+        logger.warning(f"[review] 图片归属自愈：丢弃写串引用 {dropped} 张，"
+                       f"按文件名恢复 {restored} 名学生的图片")
     return d, out
 
 
@@ -385,7 +427,8 @@ def _parse_filename_student(fn: str) -> "dict | None":
     所以这是**可逆**的——但只作为**交叉校验**证据，权威来源仍是 `students.json`。
     """
     import re as _re
-    m = _re.match(r"^(?P<name>.+?)_(?P<cls>[^_]*)\+(?P<work>[^_]*)_p(?P<page>\d+)\.[A-Za-z0-9]+$",
+    # name 用贪婪匹配：学生名里可能含 `_`；class/work 段再由 `+` 和 `_pNN` 锚定。
+    m = _re.match(r"^(?P<name>.+)_(?P<cls>.+?)\+(?P<work>.+)_p(?P<page>\d+)\.[A-Za-z0-9]+$",
                   str(fn or ""))
     if not m:
         return None
@@ -425,6 +468,39 @@ def verify_review_names(class_id: str, work_id: str) -> dict:
                 unparsable.append(f.name)
             else:
                 from_fns.add(got["name"])
+    # D239：跨学生交叉污染检查。文件名由本程序确定性生成，可直接验证归属；
+    # 另外用内容哈希抓“文件名不同但图片内容相同”的异常（AI 转写绝不能用错图）。
+    import hashlib
+    misassigned: list[dict] = []
+    path_owner: dict[str, list[str]] = {}
+    hash_owner: dict[str, list[str]] = {}
+    for s in students:
+        nm = str(s.get("name") or "").strip()
+        for raw in (s.get("images") or []):
+            fn = str(raw)
+            path_owner.setdefault(fn, []).append(nm)
+            got = _parse_filename_student(fn)
+            if got and got["name"].strip() != nm:
+                misassigned.append({"student": nm, "image": fn,
+                                    "filenameOwner": got["name"].strip()})
+            fp = d / fn
+            if fp.is_file():
+                try:
+                    h = hashlib.sha256(fp.read_bytes()).hexdigest()
+                except Exception:  # noqa: BLE001
+                    continue
+                hash_owner.setdefault(h, []).append(nm)
+    duplicate_paths = [{"image": fn, "students": sorted(set(v))}
+                       for fn, v in path_owner.items() if len(set(v)) > 1]
+    duplicate_hashes = [{"sha256": h, "students": sorted(set(v))}
+                        for h, v in hash_owner.items() if len(set(v)) > 1]
+    wa_owner: dict[str, list[str]] = {}
+    for s in students:
+        wa = str(s.get("workAnswerId") or "").strip()
+        if wa:
+            wa_owner.setdefault(wa, []).append(str(s.get("name") or "").strip())
+    duplicate_work_answer_ids = [{"workAnswerId": wa, "students": sorted(set(v))}
+                                 for wa, v in wa_owner.items() if len(set(v)) > 1]
     return {
         "ok": True,
         "dir": str(d),
@@ -434,4 +510,10 @@ def verify_review_names(class_id: str, work_id: str) -> dict:
         "onlyInFilenames": sorted(from_fns - names),
         "unparsable": unparsable,
         "missingImages": sorted(s["name"] for s in students if not s.get("images")),
+        "misassigned": misassigned,
+        "duplicateImagePaths": duplicate_paths,
+        "duplicateImageContents": duplicate_hashes,
+        "duplicateWorkAnswerIds": duplicate_work_answer_ids,
+        "crossStudentConflict": bool(misassigned or duplicate_paths
+                                     or duplicate_hashes or duplicate_work_answer_ids),
     }

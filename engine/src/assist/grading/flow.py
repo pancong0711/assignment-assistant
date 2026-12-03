@@ -201,6 +201,44 @@ def _plan_student_images(ctx: dict) -> "dict[str, list]":
     return out
 
 
+def _assert_no_cross_student_images(groups: "dict[str, list]") -> None:
+    """D239：AI 转写前拦截跨学生图片串用。
+
+    同一张图片（相同文件路径或相同内容 hash）出现在两名学生的 images[] 里，
+    几乎必然是下载清单/文件名归属错位。继续调用模型会把 A 的作答转写进 B，
+    后续 tag 审计和报告都会错，因此这里直接阻断并给出当事人。
+    """
+    import hashlib
+    from collections import defaultdict
+
+    by_path: dict[str, set[str]] = defaultdict(set)
+    by_hash: dict[str, set[str]] = defaultdict(set)
+    for stu, paths in (groups or {}).items():
+        for p in paths or []:
+            try:
+                fp = Path(p)
+                by_path[str(fp)].add(str(stu))
+                if fp.is_file():
+                    h = hashlib.sha256(fp.read_bytes()).hexdigest()
+                    by_hash[h].add(str(stu))
+            except Exception:  # noqa: BLE001 —— 校验失败交给后续正常错误
+                continue
+    conflicts = [sorted(v) for v in list(by_path.values()) + list(by_hash.values())
+                 if len(v) > 1]
+    if not conflicts:
+        return
+    pairs = sorted({tuple(c) for c in conflicts})
+    detail = "；".join("↔".join(x) for x in pairs[:8])
+    raise GradingInputError(
+        "检测到跨学生重复的作答图片："
+        + detail
+        + ("…" if len(pairs) > 8 else "")
+        + "。这会让 AI 把同一份作答转写进多名学生。"
+          "请先到「作业预览-学习通」核对/重新下载该作业图片，"
+          "或检查 students.json 的 images 归属后再批阅。"
+    )
+
+
 def _run_transcribe(ctx: dict, client, transcripts_dir: Path) -> list[Path]:
     """D98-B4：改为 batch（items 逐条独立 + 并发 + 执行报告）。
 
@@ -247,6 +285,25 @@ def _run_transcribe(ctx: dict, client, transcripts_dir: Path) -> list[Path]:
         if not groups:
             logger.warning(f"图片目录为空（无 .png/.jpg 等文件），跳过转录: {images_dir}")
             return []
+
+    # D239：任何 AI 转写前都做跨学生图片一致性检查（路径 + 内容 hash）。
+    _assert_no_cross_student_images(groups)
+    # 再核对 manifest 本身：同一 workAnswerId 被分配给多名学生也是强异常。
+    try:
+        from .inputs import verify_review_names as _verify
+        _v = _verify(str(plan.get("classId") or ""), str(plan.get("workId") or ""))
+        _dups = _v.get("duplicateWorkAnswerIds") or []
+        if _dups:
+            names = "；".join("、".join(x.get("students") or []) for x in _dups[:5])
+            raise GradingInputError(
+                "检测到多名学生共用同一个 workAnswerId（" + names
+                + "）。这会让下载/转写取到同一份作答图，已阻止 AI 转写。"
+                  "请重新下载该作业，或到学习通核对这些学生的提交页。"
+            )
+    except GradingInputError:
+        raise
+    except Exception as _exc:  # noqa: BLE001 —— 诊断失败不阻断既有链路
+        logger.warning(f"[转录] manifest 归属校验跳过：{_exc}")
 
     # D157：**强制重跑**时才覆盖已有转写；否则保留（省额度）。
     # 但这会让"两次结果一样"——所以默认在 UI 上明确标注"历史结果"。
