@@ -170,12 +170,16 @@ const resolvedScope = ref('')
 const autoReportPending = ref(false)
 /** D126-B：自增即让教师总结报告重新汇总（生成/重生成报告后调用）。 */
 const reportReloadKey = ref(0)
-async function onReviewOpen(i: number) {
+async function onReviewOpen(student: { name?: string }) {
   // D239：打开审核前重新拉一次学生清单/图片。教师可能刚在「作业预览-学习通」
   // 删除或补下过图片；沿用旧内存数据会出现“作业预览已更新、逐生审核还是旧图”。
-  const nm = String(students.value[i]?.name || '')
+  //
+  // ⚠ 这里必须按**学生对象/姓名**定位，不能用表格行号：列表可能被
+  // 「只看 tag 不同 / 待确认 / 未转写」等过滤器裁剪，`auditRows` 的 i
+  // 与完整 `students[]` 的下标不一致，会把下一位学生的图片开出来。
+  const nm = String(student?.name || '')
   await loadStudents()
-  const j = nm ? students.value.findIndex((x) => String(x.name || '') === nm) : i
+  const j = nm ? students.value.findIndex((x) => String(x.name || '') === nm) : -1
   openReview(j >= 0 ? j : 0)
   if (autoReportPending.value) {
     autoReportPending.value = false
@@ -2076,7 +2080,7 @@ onMounted(async () => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(s, i) in auditRows" :key="s.key" :class="auditRowClass(s)">
+          <tr v-for="s in auditRows" :key="s.key" :class="auditRowClass(s)">
             <td>
               <input type="checkbox"
                      :checked="!!auditChecked[String(s.name || '')]"
@@ -2128,7 +2132,7 @@ onMounted(async () => {
                       @click="runOne(s, 'full')">
                 {{ rowBusy === s.name ? '…' : '转写+批阅' }}
               </button>
-              ｜<button class="btn small" @click="onReviewOpen(i)">审核</button>
+              ｜<button class="btn small" @click="onReviewOpen(s)">审核</button>
               <div v-if="rowMsg[s.name]" class="hint" style="margin-top:2px; white-space:normal">
                 {{ rowMsg[s.name] }}
               </div>

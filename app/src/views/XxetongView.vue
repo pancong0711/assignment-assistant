@@ -1248,13 +1248,17 @@ async function openReview(cl: ClassRow, w: WorkRow) {
     reviewLoading.value = false
   }
 }
-async function openStudentPreview(idx: number) {
+async function openStudentPreview(student: { name?: string }) {
   if (!reviewWorkRef.value) {
     reviewMsg.value = '该作业尚未下载图片/批语：请先点该行的「⬇」下载，再逐生预览。'
     return
   }
+  const nm = String(student?.name || '')
   await openReviewWork(reviewWorkRef.value)
-  reviewWorkIdx.value = idx
+  // D239：列表可能来自 review HTML，而图片清单来自 students.json；
+  // 两个来源顺序不一定相同，不能拿列表下标直接当 manifest 下标。
+  const j = nm ? reviewWorkStudents.value.findIndex((x) => String(x.name || '') === nm) : -1
+  reviewWorkIdx.value = j >= 0 ? j : 0
   reviewImgIdxReset()
 }
 function reviewImgIdxReset() { reviewWorkImgIdx.value = 0; reviewWorkRotate.value = 0 }
@@ -2407,13 +2411,13 @@ onUnmounted(() => { loginSeq += 1; stopLoginPolling(); stopExtractPolling(); sto
             </tr>
           </thead>
           <tbody>
-            <tr v-for="(s, i) in reviewStudents" :key="s.studentId || s.name">
+            <tr v-for="s in reviewStudents" :key="s.studentId || s.name">
               <td style="padding:5px 8px">{{ s.name }}</td>
               <td style="padding:5px 8px; text-align:center">{{ s.score || '—' }}</td>
               <td style="padding:5px 8px; text-align:center"
                   :style="{ color: s.graded ? 'var(--c-ok, #16a34a)': '#7a5c00' }">{{ s.status }}</td>
               <td style="padding:5px 8px; text-align:center">
-                <button class="btn" style="padding:2px 8px" @click="openStudentPreview(i)">逐生预览</button>
+                <button class="btn" style="padding:2px 8px" @click="openStudentPreview(s)">逐生预览</button>
               </td>
             </tr>
           </tbody>
