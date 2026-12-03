@@ -118,6 +118,18 @@ def test_missing_mode_still_skips_existing(tmp_path: Path):
     assert 'if mode in ("update", "full"):' in src
 
 
+def test_missing_mode_redownloads_comment_images_and_clears_deleted_flag():
+    """D239：删图后「补下缺失」不能复用已删除的图片名；成功后清除删除标记。"""
+    src = (Path(__file__).resolve().parents[1] / "src/assist/xxt/review_download.py").read_text(
+        encoding="utf-8")
+    # 旧 bug：old_has_comment 为真时 comment_urls=[]，评语图片永远补不回来
+    assert "old_has_comment" not in src
+    assert "reuse_comment_text" in src
+    assert "extract_image_urls_from_html(detail.get(\"comment\") or \"\")" in src
+    assert "images_restored_at" in src
+    assert 'manifest["images_deleted"] = False' in src
+
+
 def test_manifest_keep_names_collects_all_image_kinds():
     students = [
         {"images": ["a_p01.jpg"], "comment_images": ["c_p01.jpg"],

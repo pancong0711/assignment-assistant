@@ -1231,7 +1231,7 @@ async function openReview(cl: ClassRow, w: WorkRow) {
     it => it.classId === cl.classId && it.workId === w.workId) || null
   try {
     const r = await fetchXxtReviewStudents(engUrl.value, tok.value, cl.classId, w.workId,
-      curRun.value || undefined)
+      curRun.value || undefined, { preferManifest: true })
     if (!r.ok) {
       reviewMsg.value = r.error === 'no archived review list'
         ? '本机没有该作业的 review 列表存档或已下载清单；请先执行一次「📥 提取所选」，或点该行「⬇」下载后再预览。'
@@ -1309,6 +1309,17 @@ function pollReviewDl(jobId: string) {
           } catch { /* 统计解析失败不影响完成提示 */ }
         }
         reviewDlMsg.value = `下载完成${summary}（见下方「批阅图片」文件夹）`
+        // 若逐生预览弹窗仍开着，刷新清单，避免继续显示删除/更新前的图片列表。
+        if (reviewWorkOpen.value && reviewWorkItem.value) {
+          try {
+            const m = await fetchXxtReviewWork(engUrl.value, tok.value,
+                                               reviewWorkItem.value.classId,
+                                               reviewWorkItem.value.workId)
+            reviewWorkStudents.value = m.students || []
+            reviewWorkIdx.value = Math.min(reviewWorkIdx.value,
+                                           Math.max(0, reviewWorkStudents.value.length - 1))
+          } catch { /* 刷新失败保留旧清单，下次打开会重读 */ }
+        }
       } else {
         reviewDlJobId.value = ''
         try { localStorage.removeItem('xxt-review-dl-job') } catch { /* noop */ }
@@ -1344,9 +1355,10 @@ async function updateReviewWork(it: XxtReviewImageWork,
                                  mode: 'missing' | 'update' | 'comments-only') {
   if (reviewDlLoading.value) return
   reviewDlLoading.value = true
-  reviewDlMsg.value = mode === 'missing' ? '正在补下缺失图片/批语……'
+  reviewDlMsg.value = mode === 'missing'
+    ? '正在补下缺失（只下载本地不存在的文件，不覆盖已有）……'
     : mode === 'update'
-      ? '正在更新（覆盖变化内容、旧版归档、清理孤儿）……'
+      ? '正在重新下载并更新（内容有变化才覆盖，旧版归档，清理孤儿）……'
       : '正在仅更新批语/分数……'
   try {
     const jobId = await startXxtReviewDownload(engUrl.value, tok.value, {

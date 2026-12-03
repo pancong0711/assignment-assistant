@@ -4715,8 +4715,10 @@ class Handler(BaseHTTPRequestHandler):
             from .xxt import preview as _preview
             q = urllib.parse.parse_qs(u.query)
             run_id = (q.get("run_id") or [None])[0]
+            prefer_manifest = str((q.get("preferManifest") or [""])[0]) in ("1", "true", "yes")
             rep = _preview.preview_students(
-                _xxt_home(), m_prev.group(1), m_prev.group(2), run_id=run_id)
+                _xxt_home(), m_prev.group(1), m_prev.group(2), run_id=run_id,
+                prefer_manifest=prefer_manifest)
             # D126：把「作答原件文件名」合并进学生清单（逐生审核要显示原图）。
             # preview_students 只解析列表页 HTML，没有图片名；这里用已下载的
             # students.json 补齐（read_review_students 返回绝对路径，转成文件名）。

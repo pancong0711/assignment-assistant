@@ -170,8 +170,13 @@ const resolvedScope = ref('')
 const autoReportPending = ref(false)
 /** D126-B：自增即让教师总结报告重新汇总（生成/重生成报告后调用）。 */
 const reportReloadKey = ref(0)
-function onReviewOpen(i: number) {
-  openReview(i)
+async function onReviewOpen(i: number) {
+  // D239：打开审核前重新拉一次学生清单/图片。教师可能刚在「作业预览-学习通」
+  // 删除或补下过图片；沿用旧内存数据会出现“作业预览已更新、逐生审核还是旧图”。
+  const nm = String(students.value[i]?.name || '')
+  await loadStudents()
+  const j = nm ? students.value.findIndex((x) => String(x.name || '') === nm) : i
+  openReview(j >= 0 ? j : 0)
   if (autoReportPending.value) {
     autoReportPending.value = false
     void nextTick(() => reviewModal.value?.showReportTab?.())
@@ -784,7 +789,10 @@ async function loadStudents() {
   try {
     // D130-T12：作业包（packId）优先；兼容回落作业纸 id（历史上目录键漂移过）
     const scope = { taskId: packId.value || padId.value, classDir: curWorkDir.value,
-                    altTaskId: packId.value ? padId.value : '' }
+                    altTaskId: packId.value ? padId.value : '',
+                    // 逐生审核的图片必须与「作业预览-学习通」下载清单同源；
+                    // 旧 review HTML 可能比 students.json 旧，默认优先 manifest。
+                    preferManifest: true }
     const [st, dr0] = await Promise.all([
       // 把 scope 一并传给**学生清单**：引擎据此解析 `students[].key`（表与弹窗同源）
       fetchXxtReviewStudents(props.engineAddr, props.token, w.classId, w.workId,

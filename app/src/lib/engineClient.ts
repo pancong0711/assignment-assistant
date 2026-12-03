@@ -1325,7 +1325,9 @@ export async function fetchXxtReviewStudents(
   classId: string, workId: string, runId?: string,
   /** D130-T12：把「定位草稿」的参数一并传过去，服务端据此给出统一的 `students[].key`
    *  （草稿可能按 workAnswerId 或姓名写；键必须由引擎权威解析，前端不得自行拼接）。 */
-  scope?: { taskId?: string; altTaskId?: string; classDir?: string },
+  scope?: { taskId?: string; altTaskId?: string; classDir?: string
+    /** D239：优先用已下载 students.json（图片与逐生审核同源），别用旧 review HTML */
+    preferManifest?: boolean },
 ): Promise<XxtReviewStudents> {
   const base = normalizeEngineAddr(engineAddr)
   const qs = new URLSearchParams()
@@ -1333,6 +1335,7 @@ export async function fetchXxtReviewStudents(
   if (scope?.taskId) qs.set('taskId', scope.taskId)
   if (scope?.altTaskId) qs.set('altTaskId', scope.altTaskId)
   if (scope?.classDir) qs.set('classDir', scope.classDir)
+  if (scope?.preferManifest) qs.set('preferManifest', '1')
   const q = qs.toString()
   const path = `/xxt/preview/students/${encodeURIComponent(classId)}/${encodeURIComponent(workId)}`
     + (q ? `?${q}` : '')

@@ -154,18 +154,27 @@ def _manifest_students(home: Path, class_id: str, work_id: str) -> "dict | None"
     }
 
 
-def preview_students(home, class_id: str, work_id: str, run_id: "str | None" = None) -> dict:
+def preview_students(home, class_id: str, work_id: str, run_id: "str | None" = None,
+                     prefer_manifest: bool = False) -> dict:
     """按 classId/workId（可选 run_id）找存档并解析；找不到返回 ok=False。
 
     查找顺序：
     1. 指定 run 的专属存档目录；
     2. 全局最新存档（新 run 目录优先于旧根目录，按 mtime 取新）；
     3. 已下载的 students.json manifest。
+
+    `prefer_manifest=True`：已下载的 students.json 优先于 review 列表 HTML。
+    逐生审核必须用这个口径：图片、学生行和下载清单来自同一份 manifest，
+    否则旧 review HTML 里的姓名/顺序会和刚下载的图片清单错位。
     """
     from . import layout
 
     home = Path(home)
     key = (str(class_id), str(work_id))
+    if prefer_manifest:
+        manifest = _manifest_students(home, class_id, work_id)
+        if manifest is not None:
+            return manifest
     if run_id and not re.fullmatch(r"[0-9A-Za-z\-_]{1,80}", str(run_id)):
         run_id = None
     target: "tuple[float, Path] | None" = None

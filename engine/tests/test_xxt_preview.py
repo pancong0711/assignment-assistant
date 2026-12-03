@@ -91,3 +91,24 @@ def test_preview_students_manifest_fallback(tmp_path):
     assert model["ok"] and model["source"] == "manifest"
     assert model["count"] == 2 and model["scored"] == 1
     assert [s["name"] for s in model["students"]] == ["张三", "李四"]
+
+
+def test_preview_students_prefer_manifest_matches_downloaded_images(tmp_path):
+    """D239：逐生审核默认优先 students.json，避免旧 review HTML 与下载图片错位。"""
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    (pages / "v2-review-11-22.html").write_text(FIXTURE, encoding="utf-8")
+    d = pages / "review" / "11" / "22"
+    d.mkdir(parents=True)
+    (d / "students.json").write_text(json.dumps({
+        "classId": "11", "workId": "22",
+        "students": [{"studentId": "1002", "name": "李四", "score": "88",
+                      "status": "补交", "images": ["李四_1班+作业_p01.jpg"]}],
+    }, ensure_ascii=False), encoding="utf-8")
+    # 默认仍可用归档 HTML（兼容旧页面）
+    old = preview.preview_students(tmp_path, "11", "22")
+    assert old["source"] == "archive" and old["students"][0]["name"] == "张三"
+    # 逐生审核口径：manifest 与图片同源
+    got = preview.preview_students(tmp_path, "11", "22", prefer_manifest=True)
+    assert got["source"] == "manifest"
+    assert [s["name"] for s in got["students"]] == ["李四"]

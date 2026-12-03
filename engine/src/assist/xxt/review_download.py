@@ -213,35 +213,53 @@ def download_review(storage, home, course_id: str, class_id: str, work_id: str, 
                             imgs.append(fn)
                     if mode == "missing" and not imgs:
                         imgs = [x for x in (old_st.get("images") or []) if (wdir / x).is_file()]
-                old_has_comment = mode == "missing" and (
-                    (old_st.get("comment") or "") or (old_st.get("comment_images") or []))
-                comment_text = (old_st.get("comment") or "") if old_has_comment else (detail.get("comment") or "")
-                comment_text2 = (old_st.get("comment_text") or "") if old_has_comment else html_to_text(comment_text)
+                # D239：missing 模式可以复用旧批语**文字**，但绝不能复用已删除的
+                # 图片文件名；图片 URL 必须重新解析，缺失文件按需补下。
+                reuse_comment_text = mode == "missing" and bool(
+                    old_st.get("comment") or old_st.get("comment_text")
+                    or old_st.get("comment_images"))
+                comment_text = ((old_st.get("comment") or "")
+                                if reuse_comment_text else (detail.get("comment") or ""))
+                comment_text2 = ((old_st.get("comment_text") or "")
+                                 if reuse_comment_text else html_to_text(comment_text))
                 comment_imgs = [x for x in (old_st.get("comment_images") or [])
-                                if (wdir / x).is_file()] if old_has_comment else []
-                comment_urls = [] if old_has_comment else (
-                    extract_image_urls_from_html(comment_text)
-                    + extract_image_urls_from_html(detail.get("ueditor0") or ""))
+                                if (wdir / x).is_file()] if mode == "missing" else []
+                # 批语图片 URL 永远以本次详情页为准；详情页没有时才用旧 HTML 兜底。
+                comment_urls = (extract_image_urls_from_html(detail.get("comment") or "")
+                                + extract_image_urls_from_html(detail.get("ueditor0") or ""))
+                if not comment_urls and mode == "missing":
+                    comment_urls = (extract_image_urls_from_html(old_st.get("comment") or "")
+                                    + extract_image_urls_from_html(old_st.get("ueditor0") or ""))
                 seen_c = set()
                 for n, url in enumerate(comment_urls, 1):
                     if url in seen_c:
                         continue
                     seen_c.add(url)
-                    fn = _save(url, len(comment_imgs) + 1, "comment")
+                    fn = _save(url, len(comment_imgs) + 1, "comment",
+                               force=(mode in ("full", "update")))
                     if fn:
                         comment_imgs.append(fn)
-                q_imgs: list = []
+                # 题目批语同上：missing 复用文字，但图片引用只保留仍存在的文件，
+                # 其余从本次详情页重新下载。
                 re_use_q = mode == "missing" and bool(old_st.get("per_question_comments"))
-                if re_use_q:
-                    q_imgs = old_st.get("per_question_comment_images") or []
-                else:
-                    for qi, txt in enumerate(detail.get("per_question_comments") or [], 1):
-                        one = []
-                        for url in extract_image_urls_from_html(txt or ""):
-                            fn = _save(url, len(one) + 1, "comment", qidx=qi, force=(mode == "full"))
-                            if fn:
-                                one.append(fn)
-                        q_imgs.append(one)
+                old_q_imgs = old_st.get("per_question_comment_images") or []
+                old_q_texts = old_st.get("per_question_comments") or []
+                new_q_texts = detail.get("per_question_comments") or []
+                q_count = max(len(new_q_texts), len(old_q_texts) if re_use_q else 0)
+                q_imgs: list = []
+                for qi in range(1, q_count + 1):
+                    txt = (new_q_texts[qi - 1] if qi <= len(new_q_texts)
+                           else (old_q_texts[qi - 1] if qi <= len(old_q_texts) else ""))
+                    one: list[str] = []
+                    if mode == "missing" and qi <= len(old_q_imgs):
+                        one = [x for x in (old_q_imgs[qi - 1] or [])
+                               if isinstance(x, str) and (wdir / x).is_file()]
+                    for url in extract_image_urls_from_html(txt or ""):
+                        fn = _save(url, len(one) + 1, "comment", qidx=qi,
+                                   force=(mode in ("full", "update")))
+                        if fn:
+                            one.append(fn)
+                    q_imgs.append(one)
                 steps.append({"action": "下载学生作答",
                               "detail": f'{s["name"]}: {len(imgs)} 张图',
                               "ts": time.strftime("%H:%M:%S")})
@@ -288,6 +306,17 @@ def download_review(storage, home, course_id: str, class_id: str, work_id: str, 
         "stats": stats,
         "students": students_out, "aborted": aborted[:80],
     }
+    # 重新下载成功后必须清掉“图片已删除”标记，否则索引/预览会继续把图片区
+    # 隐藏为“图片已删除”，教师看到的就是“补下成功但页面没变化”。
+    restored_imgs = any(
+        (s.get("images") or s.get("comment_images")
+         or any(x for x in (s.get("per_question_comment_images") or [])))
+        for s in students_out)
+    if restored_imgs:
+        manifest["images_deleted"] = False
+        manifest["images_restored_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    elif old_manifest.get("images_deleted"):
+        manifest["images_deleted"] = True
     mp = review_store.write_manifest(home, class_id, work_id, manifest)
     try:
         pruned = review_store.prune_review(home, months=months)
