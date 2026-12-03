@@ -154,10 +154,28 @@ def review_dir_for(class_id: str, work_id: str) -> Path:
     return layout.pages_dir() / "review" / str(class_id) / str(work_id)
 
 
-def _answer_owner(fname: str) -> "str | None":
-    """作答图文件名 → 学生名（仅用于**归属校验/自愈**，权威仍是 manifest）。"""
-    got = _parse_filename_student(fname)
-    return str(got["name"]).strip() if got else None
+def _answer_owner(fname: str, *, class_name: str = "",
+                  work_name: str = "") -> "tuple[str | None, bool]":
+    """作答图文件名 → (学生名, 是否精确匹配)。
+
+    优先用 manifest 里的 `className/workName` 做**精确后缀匹配**，避免班级名/作业名
+    里含 `_` 时通用正则把学生名截错（曾导致把合法图片误判为“别人的图”而全部丢弃）。
+    通用正则只作兼容兜底；`strict=False` 时调用方**不得据此删图**，只能用于恢复候选。
+    """
+    import re as _re
+    from ..xxt.review import sanitize_filename
+
+    fn = str(fname or "")
+    cls = sanitize_filename(class_name).strip() if class_name else ""
+    work = sanitize_filename(work_name).strip() if work_name else ""
+    if cls and work:
+        pat = (r"^(?P<name>.+)_" + _re.escape(cls) + r"\+"
+               + _re.escape(work) + r"_p\d+\.[A-Za-z0-9]+$")
+        m = _re.match(pat, fn)
+        if m:
+            return str(m.group("name")).strip(), True
+    got = _parse_filename_student(fn)
+    return (str(got["name"]).strip(), False) if got else (None, False)
 
 
 def read_review_students(class_id: str, work_id: str) -> tuple[Path, list[dict]]:
@@ -183,14 +201,18 @@ def read_review_students(class_id: str, work_id: str) -> tuple[Path, list[dict]]
     except Exception:  # noqa: BLE001
         return d, []
     students = data.get("students") if isinstance(data, dict) else None
+    cls_name = str((data or {}).get("className") or "") if isinstance(data, dict) else ""
+    work_name = str((data or {}).get("workName") or "") if isinstance(data, dict) else ""
     # 目录中实际存在的作答图，按文件名 owner 分组（排除评语图）。
     by_owner: dict[str, list[str]] = {}
     if d.is_dir():
         for f in sorted(d.iterdir()):
             if not f.is_file() or "_comment" in f.name:
                 continue
-            owner = _answer_owner(f.name)
-            if owner:
+            owner, strict = _answer_owner(f.name, class_name=cls_name,
+                                           work_name=work_name)
+            # 只有精确 owner 才用于“按目录恢复”；通用兜底解析不参与恢复，避免误配。
+            if owner and (strict or not (cls_name and work_name)):
                 by_owner.setdefault(owner, []).append(str(f))
     out: list[dict] = []
     dropped = 0
@@ -204,9 +226,11 @@ def read_review_students(class_id: str, work_id: str) -> tuple[Path, list[dict]]
             p = d / str(name)
             if not p.is_file():
                 continue
-            owner = _answer_owner(str(name))
-            # 规范文件名但 owner 不是本生 → 明确写串，丢弃；旧名/不可解析 → 保留。
-            if owner is not None and owner != nm:
+            owner, strict = _answer_owner(str(name), class_name=cls_name,
+                                           work_name=work_name)
+            # 只有**精确后缀解析且明确不属于本生**才丢弃；旧名/通用兜底解析保留，
+            # 避免因命名规则边界把合法作答图全部误删。
+            if strict and owner is not None and owner != nm:
                 dropped += 1
                 continue
             manifest_imgs.append(str(p))

@@ -213,6 +213,12 @@ def download_review(storage, home, course_id: str, class_id: str, work_id: str, 
                             imgs.append(fn)
                     if mode == "missing" and not imgs:
                         imgs = [x for x in (old_st.get("images") or []) if (wdir / x).is_file()]
+                else:
+                    # D239：仅更新批语/分数时**必须保留原有作答图引用**。
+                    # 此前 imgs 初始化为 []，comments-only 会把 manifest 的 images
+                    # 全部写成空，导致逐生审核显示“该生没有已下载的作答图”，
+                    # 实际文件却还在目录里。
+                    imgs = [x for x in (old_st.get("images") or []) if (wdir / x).is_file()]
                 # D239：missing 模式可以复用旧批语**文字**，但绝不能复用已删除的
                 # 图片文件名；图片 URL 必须重新解析，缺失文件按需补下。
                 reuse_comment_text = mode == "missing" and bool(

@@ -25,7 +25,8 @@ def _touch(d: Path, name: str, data: bytes = b"img") -> Path:
 
 def _manifest(d: Path, students: list[dict]) -> None:
     (d / "students.json").write_text(json.dumps({
-        "classId": "11", "workId": "22", "students": students,
+        "classId": "11", "workId": "22", "className": "1班", "workName": "作业",
+        "students": students,
     }, ensure_ascii=False), encoding="utf-8")
 
 
@@ -64,6 +65,21 @@ def test_read_review_students_restores_by_filename_when_manifest_all_wrong(tmp_p
     assert by["李四"] == [b1.name]
 
 
+def test_read_review_students_keeps_images_when_class_work_contain_underscore(tmp_path, monkeypatch):
+    """班级/作业名含 `_` 时，精确后缀匹配不能把合法图片误判成别人的图。"""
+    d = _workdir(tmp_path)
+    d.mkdir(parents=True)
+    fn = "张三_1_班+作_业_p01.jpg"
+    _touch(d, fn, b"A1")
+    (d / "students.json").write_text(json.dumps({
+        "classId": "11", "workId": "22", "className": "1_班", "workName": "作_业",
+        "students": [{"name": "张三", "workAnswerId": "1", "images": [fn]}],
+    }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(inputs, "review_dir_for", lambda _c, _w: d)
+    _d, rows = inputs.read_review_students("11", "22")
+    assert [Path(x).name for x in rows[0]["images"]] == [fn]
+
+
 def test_verify_review_names_reports_cross_student_conflicts(tmp_path, monkeypatch):
     d = _workdir(tmp_path)
     d.mkdir(parents=True)
@@ -98,3 +114,11 @@ def test_transcribe_guard_allows_same_student_multi_page_duplicate(tmp_path):
 def test_filename_owner_supports_underscore_in_student_name():
     got = inputs._parse_filename_student("张_三_1班+物理作业_p02.png")
     assert got and got["name"] == "张_三"
+
+
+def test_comments_only_preserves_existing_answer_images():
+    """仅更新批语不能把 manifest 的作答图引用清空（D239 回归）。"""
+    src = (Path(__file__).resolve().parents[1]
+           / "src/assist/xxt/review_download.py").read_text(encoding="utf-8")
+    assert "仅更新批语/分数时**必须保留原有作答图引用**" in src
+    assert 'imgs = [x for x in (old_st.get("images") or []) if (wdir / x).is_file()]' in src
