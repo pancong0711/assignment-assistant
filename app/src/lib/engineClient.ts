@@ -1255,7 +1255,10 @@ export async function postXxtClassMap(
 /** D219：批阅启动结果——`busy` 表示已有任务在跑，页面应接上它而不是报错。 */
 export type XxtGradeStart =
   | { kind: 'started'; jobId: string }
-  | { kind: 'busy'; jobId: string; error: string }
+  | { kind: 'busy'; jobId: string; error: string
+      /** D240：正在运行的任务范围——全班/逐生。旧引擎没有该字段时为 unknown。 */
+      runningScope?: 'class' | 'student' | 'unknown'
+      runningStudents?: string[] }
 
 /** POST /xxt/grade/ai-run：把作业包 + 班级/作业交给引擎跑 AI 两段式（返回 job_id）。 */
 export async function startXxtGradeAi(
@@ -1284,11 +1287,18 @@ export async function startXxtGradeAi(
     body: JSON.stringify(payload),
   })
   const o = (await res.json().catch(() => ({}))) as {
-    job_id?: string; error?: string; hint?: string; stage?: string }
+    job_id?: string; error?: string; hint?: string; stage?: string
+    runningScope?: string; runningStudents?: string[] }
   // D219：409 busy = 该作业已有批阅任务在跑 → 接上它（不是失败）
+  // D240：同时带回该任务的真实范围，前端不能把全班任务冒充成当前学生的任务。
   if (res.status === 409 && o.stage === 'busy' && o.job_id) {
+    const runningScope = o.runningScope === 'class' || o.runningScope === 'student'
+      ? o.runningScope : 'unknown'
     return { kind: 'busy', jobId: String(o.job_id),
-             error: String(o.error || '该作业已有批阅任务在运行') }
+             error: String(o.error || '该作业已有批阅任务在运行'),
+             runningScope,
+             runningStudents: Array.isArray(o.runningStudents)
+               ? o.runningStudents.map(String) : [] }
   }
   if (!res.ok) {
     throw new Error(o.error || o.hint || `HTTP ${res.status}`)
@@ -1821,9 +1831,11 @@ export interface TagsSnapshot {
   classDir?: string
   packId?: string
   generatedAt?: string
-  /** recompute-tags（重算并打 tag 时写入）/ auto-at-grade（批阅时补写）/ manual-refresh */
+  /** recompute-tags（重算并打 tag 时写入）/ auto-at-grade（批阅时补写）/ manual-refresh / manual-tags */
   source?: string
-  students?: Array<{ number: string; name: string; tag: string; composite?: number }>
+  students?: Array<{ number: string; name: string; tag: string; composite?: number
+    /** D241：该 tag 是否由教师手动覆盖（批量/逐生/审计），用于快照溯源。 */
+    manualTag?: boolean; punish?: boolean }>
   tagCounts?: Record<string, number>
   diff?: {
     changed: boolean
@@ -1839,7 +1851,8 @@ export interface TagsSnapshot {
 export async function saveTagsSnapshot(
   engineAddr: string, token: string | undefined,
   payload: { classDir: string; packId: string
-    students: Array<{ number?: string; name: string; tag?: string; composite?: number }>
+    students: Array<{ number?: string; name: string; tag?: string; composite?: number
+      manualTag?: boolean; punish?: boolean }>
     source?: string; force?: boolean },
 ): Promise<{ ok?: boolean; path?: string; count?: number; created?: boolean
              skipped?: string; error?: string }> {

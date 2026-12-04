@@ -92,6 +92,9 @@ _RENDER_RUNNING: set = set()
 # 教师又点逐生批阅”造成两个任务并发抢同一份转写/评阅目录）。
 _GRADE_LOCK = threading.Lock()
 _GRADE_RUNNING: dict = {}   # scope_key -> job_id
+# D240：记录运行中批阅任务的真实范围（全班/逐生 + 学生名单）。
+# 409-busy 时回传给 PWA，避免逐生按钮把后台全班任务误当成“该生批阅”。
+_GRADE_JOB_META: dict = {}  # job_id -> {scope, students, label, started_at}
 
 
 def _grade_scope_key(cid: str, kid: str, work: str, task_id: str) -> str:
@@ -108,6 +111,7 @@ def _grade_job_running(scope_key: str) -> "str | None":
         if str(info.get("status") or "") == "running":
             return jid
         _GRADE_RUNNING.pop(scope_key, None)
+        _GRADE_JOB_META.pop(jid, None)
         return None
 # D192：登录任务超过这个时长仍 running，视为卡死的旧任务（CLI 等待窗口 1800s + 余量）。
 _XXT_LOGIN_MAX_AGE = 1900
@@ -3252,10 +3256,13 @@ class Handler(BaseHTTPRequestHandler):
                 args += ["--limit", str(int(payload.get("limit")))]
             # D148：逐生补批（只处理指定学生，避免整批重跑）
             stu_ = payload.get("students")
+            requested_students: list[str] = []
             if isinstance(stu_, list) and stu_:
-                args += ["--students", ",".join(str(x) for x in stu_)]
+                requested_students = [str(x) for x in stu_ if str(x).strip()]
             elif isinstance(stu_, str) and stu_.strip():
-                args += ["--students", stu_]
+                requested_students = [x.strip() for x in stu_.split(",") if x.strip()]
+            if requested_students:
+                args += ["--students", ",".join(requested_students)]
             # D157：强制重跑（逐生补批必须能覆盖已有结果）
             if payload.get("force") is True:
                 args += ["--force-rerun"]
@@ -3269,8 +3276,12 @@ class Handler(BaseHTTPRequestHandler):
             _scope_key = _grade_scope_key(cid, kid, work, task_id)
             _running_job = _grade_job_running(_scope_key)
             if _running_job:
+                _meta = _GRADE_JOB_META.get(_running_job) or {}
+                _running_scope = str(_meta.get("scope") or "unknown")
                 self._json({"ok": False, "stage": "busy", "job_id": _running_job,
                             "error": "该作业已有批阅任务在运行，已为你接上该任务",
+                            "runningScope": _running_scope,
+                            "runningStudents": list(_meta.get("students") or []),
                             "hint": ("页面会继续显示它的进度；如需中止请点「取消任务」，"
                                      "完成或取消后再点新的批阅")}, 409)
                 return
@@ -3296,6 +3307,11 @@ class Handler(BaseHTTPRequestHandler):
             job_id = secrets.token_urlsafe(6)
             with _GRADE_LOCK:
                 _GRADE_RUNNING[_scope_key] = job_id
+                _GRADE_JOB_META[job_id] = {
+                    "scope": "student" if requested_students else "class",
+                    "students": list(requested_students),
+                    "started_at": time.time(),
+                }
             self._start_stream_job(job_id, _xxt_cli_cmd(args), env, "xxt_grade_ai", "xxt-grade-ai", cwd,
                                    journal_kind="xxt_grade_ai",
                                    journal_params={"courseId": cid, "classId": kid, "workId": work,

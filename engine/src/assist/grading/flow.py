@@ -840,6 +840,10 @@ def run_task(task_path: Path, ws: Path, images_dir: Path | None = None,
         summary_rec["evaluate_skipped"] = list(ctx["evaluate_skipped"])
     if ctx.get("evaluate_summary"):
         summary_rec["evaluate_summary"] = dict(ctx["evaluate_summary"])
+    # D240：把草稿落盘结果带回 CLI。批阅产物已生成但草稿写入失败时，
+    # 任务本身仍可能 returncode=0；PWA 必须据此提示“AI 状态/报告为何看不见”。
+    if draft_rep:
+        summary_rec["draft_persist"] = dict(draft_rep)
     journal_append(journal, summary_rec)
     return summary_rec
 

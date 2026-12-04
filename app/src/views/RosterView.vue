@@ -275,17 +275,23 @@ const snapshotBusy = ref(false)
 const snapshotPackOptions = computed(() =>
   (packStore.packs || []).map((p) => ({ id: p.id, name: (p as any).name || p.id })))
 
-async function freezeSnapshotIfChosen(force = false) {
+async function freezeSnapshotIfChosen(force = false, sourceOverride = '') {
   const pid = String(snapshotPackId.value || '').trim()
   const cd = activeClassDir.value
-  if (!pid || !cd) return
+  if (!pid || !cd) return null
   snapshotBusy.value = true
   try {
     const r = await saveTagsSnapshot(settingsStore.engineUrl, settingsStore.engineToken, {
       classDir: cd, packId: pid,
+      // D241：快照必须显式取**当前 roster 的 tag**（含批量/逐生手动覆盖）。
+      // 批量打 tag 现在也走 setManualTag，因此这里的 tag 值就是教师最终看到的 tag。
       students: roster.students.map((x) => ({
-        number: x.number, name: x.name, tag: x.tag })),
-      source: force ? 'manual-refresh' : 'recompute-tags',
+        number: x.number, name: x.name, tag: x.tag,
+        // D241：同时记录综合分与“手动覆盖”来源，便于核对快照里的 tag 是否来自
+        // 批量/逐生手动打 tag，而不是自动切分结果。
+        ...(typeof x.score === 'number' ? { composite: x.score } : {}),
+        manualTag: !!x.manualTag, punish: !!x.punish })),
+      source: sourceOverride || (force ? 'manual-refresh' : 'recompute-tags'),
       force,
     })
     snapshotMsg.value = r?.ok
@@ -295,9 +301,30 @@ async function freezeSnapshotIfChosen(force = false) {
               ? `✅ 已冻结「${pid}」的学生→tag 快照（${r.count} 人）`
               : `ℹ 「${pid}」快照已存在，未覆盖（${r.skipped || ''}）。如需更新请点「刷新快照」`))
       : `❌ 快照写入失败：${r?.error || '未知错误'}`
+    return r
   } catch (e) {
     snapshotMsg.value = `快照写入失败：${String((e as Error).message || e)}`
+    return null
   } finally { snapshotBusy.value = false }
+}
+
+/** D241：手动 tag 变更后同步快照状态。
+ *
+ *  - 尚未关联作业包：当前名单已更新，但不会有快照；
+ *  - 该包还没有快照：立即冻结一份（包含刚打的 tag）；
+ *  - 该包已有快照：**不自动覆盖**（批阅中途改快照会破坏历史可复现性），
+ *    但明确提示教师点「🔄 刷新快照」把本次手动 tag 写进去。
+ */
+async function syncSnapshotAfterManualTag(what = '手动 tag') {
+  const pid = String(snapshotPackId.value || '').trim()
+  if (!pid) return
+  const r = await freezeSnapshotIfChosen(false, 'manual-tags')
+  if (r?.ok && r.created) {
+    snapshotMsg.value = `✅ 已把${what}写入「${pid}」快照（${r.count} 人）`
+  } else if (r?.ok && !r.created) {
+    snapshotMsg.value = `⚠ 当前名单的${what}已更新，但「${pid}」快照已存在；`
+      + '为避免破坏历史依据未自动覆盖。请点「🔄 刷新快照」把本次手动 tag 同步进去。'
+  }
 }
 
 /** D239：教师显式刷新某包快照。覆盖前引擎会自动存 `roster-tags/_history/` 副本；
@@ -747,6 +774,7 @@ function sortedIdx<T extends { name: string; number: string }>(arr: T[], sort: '
 function setTag(stuIdx: number, ev: Event) {
   const val = (ev.target as HTMLSelectElement).value
   roster.setManualTag(roster.students[stuIdx], val)
+  void syncSnapshotAfterManualTag(`学生「${roster.students[stuIdx]?.name || ''}」的手动 tag`)
 }
 
 /** D94-T3：标签预览显示行（原索引 + 学生），按 labelSort。 */
@@ -781,21 +809,31 @@ function applyBatchTag() {
       roster.students[idx].name = nm
       added++
     }
-    if (idx >= 0) { roster.students[idx].tag = batchTag.value; hit++ }
+    if (idx >= 0) {
+      // D241：批量打 tag 与逐生下拉/手动改 tag 必须同语义——走 setManualTag 才会置 manualTag，
+      // 否则下一次「重算并自动切分」会把手动批量 tag 冲掉，导出 special_tag / 快照
+      // 也会丢掉“这是手动覆盖”的信息。
+      roster.setManualTag(roster.students[idx], batchTag.value)
+      hit++
+    }
   }
   roster.touch()
-  batchMsg.value = `已给 ${hit} 人打上 ${batchTag.value}（新增 ${added} 人）`
+  batchMsg.value = `已给 ${hit} 人打上 ${batchTag.value}（新增 ${added} 人；已记为手动覆盖）`
+  void syncSnapshotAfterManualTag(`批量打的 tag（${batchTag.value}）`)
 }
 
 function setPunish(stuIdx: number, ev: Event) {
   const stu = roster.students[stuIdx]
   if ((ev.target as HTMLInputElement).checked) {
     roster.setManualTag(stu, 'punish')
+    void syncSnapshotAfterManualTag('punish 手动覆盖')
     return
   }
   // D56-I3：取消 punish 仅在"当前 tag 就是 punish"时清空；否则保留学生原有 tag（此前会误清）
-  if (stu.tag === 'punish') roster.setManualTag(stu, '')
-  else roster.touch()
+  if (stu.tag === 'punish') {
+    roster.setManualTag(stu, '')
+    void syncSnapshotAfterManualTag('punish 清除')
+  } else roster.touch()
 }
 
 // punish 快捷勾选：见下面名单表操作说明（tag 选择即覆盖，punish 在下拉中）

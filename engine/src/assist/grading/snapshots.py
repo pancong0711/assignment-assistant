@@ -88,12 +88,19 @@ def _norm_rows(students) -> list[dict]:
         name = str(s.get("name") or "").strip()
         if not name:
             continue
-        out.append({
+        row = {
             "number": str(s.get("number") or "").strip(),
             "name": name,
             "tag": str(s.get("tag") or "").strip(),
             **({"composite": s["composite"]} if "composite" in s else {}),
-        })
+        }
+        # D241：快照不仅记录最终 tag，也记录它是否来自教师手动覆盖。
+        # 这样“批量打 tag → 刷新快照”后可从快照直接核对来源，且不影响旧快照读取。
+        if "manualTag" in s:
+            row["manualTag"] = bool(s.get("manualTag"))
+        if "punish" in s:
+            row["punish"] = bool(s.get("punish"))
+        out.append(row)
     return out
 
 

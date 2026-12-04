@@ -267,6 +267,18 @@ async function runOne(s: any, mode: 'transcribe' | 'evaluate' | 'full') {
     rowMsg.value = { ...rowMsg.value, [s.name]: '⚠ 请先在 ③ 区选择作业（含作业包/作业纸）' }
     return
   }
+  // D240：任何批阅任务运行期间都不允许再从行内发起。此前全局任务在后台跑时，
+  // 行内「批阅」会拿到同一作业的 409-busy，并被前端误当成“该生批阅”接上；
+  // 实际执行的是全局任务，于是看起来“点一名学生却批了全班”。
+  if (busy.value || gradeJob.value) {
+    const cur = gradeJob.value
+    rowMsg.value = { ...rowMsg.value, [s.name]:
+      `⚠ 未启动本生批阅：${cur
+        ? `当前已有${cur.scope === 'class' ? '全班' : '逐生'}批阅任务正在运行`
+        : '其他批阅/报告操作正在进行'}。`
+      + '请等待完成或点上方「⏹ 取消任务」后再试。' }
+    return
+  }
   const steps = mode === 'full' ? ['transcribe', 'evaluate']
     : mode === 'transcribe' ? ['transcribe'] : ['evaluate']
   // D171-T1 / D174：与上方三键同口径 ——「批阅」= 出批语+打分，「③」= 转写+批阅。
@@ -304,12 +316,33 @@ async function runOne(s: any, mode: 'transcribe' | 'evaluate' | 'full') {
       allowPartial: true,
     })
     if (start.kind === 'busy') {
-      // D219：同一作业已有批阅任务在跑 → 接上它（不并发、不误报失败）
-      rowMsg.value = { ...rowMsg.value,
-        [s.name]: `⏳ ${start.error}（已接上该任务）` }
+      // D240：409-busy 表示**该作业已有批阅任务在跑**，不等于“本生批阅已启动”。
+      // 旧逻辑直接把它当成该生任务继续轮询，最终显示「某生批阅完成」，
+      // 但真正跑完的是后台的全局任务 → 教师看到“点一个人，全班都被批了”。
+      // 现在只接管任务状态（可取消/等完成），绝不把它标成该生结果。
+      const runningScope = start.runningScope || 'unknown'
+      const runningDesc = runningScope === 'class' ? '全班批阅'
+        : runningScope === 'student' ? '另一名学生的批阅' : '已有批阅'
+      rowMsg.value = { ...rowMsg.value, [s.name]:
+        `⚠ 本生批阅未启动：${start.error}（正在运行：${runningDesc}）。`
+        + '请等待它完成或点上方「⏹ 取消任务」后再点本生「批阅」。' }
+      // 若本页此前没有接管这个任务（例如刷新后），把它挂到统一任务条上，
+      // 以便教师能看到进度并取消；不要用该生姓名冒充任务名。
+      if (!gradeJob.value) {
+        gradeJob.value = { id: start.jobId, label: `已有${runningDesc}任务`,
+          rowName: '', scope: runningScope === 'student' ? 'student' : 'class',
+          startedAt: Date.now() }
+        try { localStorage.setItem(GRADE_JOB_KEY, JSON.stringify(gradeJob.value)) } catch { /* noop */ }
+        progress.value = `⏳ 已接上${runningDesc}任务；该任务完成前不会启动任何逐生批阅。`
+        void pollJob(start.jobId, `已有${runningDesc}任务`, '',
+                     runningScope === 'student' ? 'student' : 'class')
+          .then(() => refreshAfterGrade())
+          .catch((e) => { progress.value = `接续批阅任务失败：${String(e)}` })
+      }
+      return
     }
-    await pollJob(start.jobId, `「${s.name}」${label}`, s.name)
-    await loadStudents()
+    await pollJob(start.jobId, `「${s.name}」${label}`, s.name, 'student')
+    await refreshAfterGrade()
   } catch (e) {
     rowMsg.value = { ...rowMsg.value,
       [s.name]: `❌ ${label}失败：${String((e as Error).message || e)}` }
@@ -324,23 +357,37 @@ async function runOne(s: any, mode: 'transcribe' | 'evaluate' | 'full') {
  * 教师随后点逐生批阅，实际是那个后台任务把全班评完了 → 看起来“两个键功能错位”。
  * 现在：任务 id 落 localStorage（刷新/切页后可接上），并可显式取消。 */
 const GRADE_JOB_KEY = 'assignment-assistant.grade-job.v1'
-const gradeJob = ref<{ id: string; label: string; rowName: string; startedAt: number } | null>(null)
+type GradeJobScope = 'class' | 'student'
+interface GradeJobState {
+  id: string; label: string; rowName: string
+  /** D240：明确区分全班任务与逐生任务，409-busy 时不再把全班任务当成某生任务。 */
+  scope: GradeJobScope
+  startedAt: number
+}
+const gradeJob = ref<GradeJobState | null>(null)
 
-function rememberGradeJob(id: string, label: string, rowName = '') {
-  gradeJob.value = { id, label, rowName, startedAt: Date.now() }
+function rememberGradeJob(id: string, label: string, rowName = '',
+                          scope: GradeJobScope = rowName ? 'student' : 'class') {
+  gradeJob.value = { id, label, rowName, scope, startedAt: Date.now() }
   try { localStorage.setItem(GRADE_JOB_KEY, JSON.stringify(gradeJob.value)) } catch { /* noop */ }
 }
 function forgetGradeJob() {
   gradeJob.value = null
   try { localStorage.removeItem(GRADE_JOB_KEY) } catch { /* noop */ }
 }
-function loadGradeJob() {
+function loadGradeJob(): GradeJobState | null {
   try {
     const raw = localStorage.getItem(GRADE_JOB_KEY)
     if (!raw) return null
-    const o = JSON.parse(raw) as { id?: string; label?: string; rowName?: string; startedAt?: number }
-    return o?.id ? { id: String(o.id), label: String(o.label || '批阅'),
-                    rowName: String(o.rowName || ''), startedAt: Number(o.startedAt || 0) } : null
+    const o = JSON.parse(raw) as { id?: string; label?: string; rowName?: string
+      scope?: string; startedAt?: number }
+    if (!o?.id) return null
+    const rowName = String(o.rowName || '')
+    // 兼容 D219 旧记录（没有 scope 字段）：有 rowName 即逐生，否则按全班处理。
+    const scope: GradeJobScope = o.scope === 'student' || (!o.scope && !!rowName)
+      ? 'student' : 'class'
+    return { id: String(o.id), label: String(o.label || '批阅'), rowName, scope,
+             startedAt: Number(o.startedAt || 0) }
   } catch { return null }
 }
 /** D219：取消正在运行的批阅任务（引擎侧真 terminate）。 */
@@ -352,18 +399,26 @@ async function cancelGradeJob() {
   const r = await cancelXxtJob(props.engineAddr, props.token, g.id)
   progress.value = r?.ok ? '⏹ 已发送取消请求（任务将很快停止）'
     : `取消失败：${r?.error || '未知错误'}`
-  if (r?.ok) forgetGradeJob()
+  if (r?.ok) {
+    forgetGradeJob()
+    busy.value = false
+    rowBusy.value = ''
+  }
 }
 
-async function pollJob(jobId: string, label: string, rowName = '') {
-  rememberGradeJob(jobId, label, rowName)
+interface GradePollResult { ok: boolean; status: string; final: string }
+
+async function pollJob(jobId: string, label: string, rowName = '',
+                       scope: GradeJobScope = rowName ? 'student' : 'class'):
+                       Promise<GradePollResult> {
+  rememberGradeJob(jobId, label, rowName, scope)
   for (let i = 0; i < 1200; i++) {          // D219：40 分钟（原 20 分钟）
     await new Promise((r) => window.setTimeout(r, 2000))
     const job = await fetchXxtLoginJob(props.engineAddr, props.token, jobId)
     const line = (job.lines || []).slice(-1)[0] || ''
     const text = `${label}：${line.slice(-160)}`
     if (rowName) rowMsg.value = { ...rowMsg.value, [rowName]: text }
-    else msg.value = text
+    else progress.value = text
     if (job.status !== 'running') {
       forgetGradeJob()
       // D219：解析引擎的评阅统计，如实显示“新评 N / 跳过 M”，
@@ -373,6 +428,19 @@ async function pollJob(jobId: string, label: string, rowName = '') {
       const marker = (job.lines || []).filter(l => l.startsWith('__GRADE_SUMMARY__')).slice(-1)[0]
       if (marker) {
         try { st = JSON.parse(marker.slice('__GRADE_SUMMARY__'.length)) } catch { /* ignore */ }
+      }
+      // D240：批阅产物已生成但草稿写入失败时，引擎仍会 returncode=0；
+      // 必须显式提示，否则逐生审核里会一直显示“未跑/无报告”。
+      let draftWarn = ''
+      const dm = (job.lines || []).filter(l => l.startsWith('__DRAFT_PERSIST__')).slice(-1)[0]
+      if (dm) {
+        try {
+          const dp = JSON.parse(dm.slice('__DRAFT_PERSIST__'.length)) as
+            { ok?: boolean; error?: string; skipped?: string; count?: number }
+          if (dp.error) draftWarn = `；⚠ 本地批阅草稿写入失败：${dp.error}`
+          else if (dp.skipped) draftWarn = `；⚠ 本地批阅草稿未写入：${dp.skipped}`
+          else if (dp.ok && typeof dp.count === 'number') draftWarn = `；草稿 ${dp.count} 份`
+        } catch { /* ignore */ }
       }
       const detail = marker
         ? `（新评 ${st.evaluated ?? 0} · 跳过已有 ${st.skippedExisting ?? 0}`
@@ -388,16 +456,25 @@ async function pollJob(jobId: string, label: string, rowName = '') {
       } else {
         final = `✅ ${label}完成${detail}`
       }
+      final += draftWarn
       if (rowName) rowMsg.value = { ...rowMsg.value, [rowName]: final }
-      else msg.value = final
-      return
+      else progress.value = final
+      return { ok: done, status: String(job.status || ''), final }
     }
   }
   // D219：超时不等于失败——任务仍在后台跑，保留 job 以便取消/接续
   const to = `⏳ ${label}超过 40 分钟仍在后台执行（任务 ${jobId}）。`
     + '可点「⏹ 取消任务」或稍后刷新本页自动接上。'
   if (rowName) rowMsg.value = { ...rowMsg.value, [rowName]: to }
-  else msg.value = to
+  else progress.value = to
+  return { ok: false, status: 'timeout', final: to }
+}
+
+/** D240：批阅任务结束后统一刷新逐生审核的 AI 状态、分数、报告模式与报告进度。 */
+async function refreshAfterGrade() {
+  await loadStudents()
+  await refreshReportProgress()
+  if (versionsOpen.value) await loadReportVersions()
 }
 
 const students = ref<Array<{ name: string; key: string; studentId?: string; tag?: string; images?: string[] }>>([])
@@ -759,7 +836,12 @@ const pads = computed(() => (taskpadStore.saved || []).map((x: any) => ({
   id: String(x.id || ''), tag: String(x.target_tag || ''), json: x.json || '',
 })))
 const curWork = computed(() => works.value.find(w => w.key === workKey.value))
-const ungraded = computed(() => students.value.filter(s => !drafts.value[s.key]).map(s => s.name))
+const ungraded = computed(() => students.value.filter((s) => {
+  // D240：必须走 draftOf 的兜底键（workAnswerId / 姓名 / altKeys），
+  // 不能只看 drafts[s.key]；否则草稿键漂移时明明已批阅也会被算成“未批阅”。
+  const ai = draftOf(s).ai || {}
+  return !(ai.comment && ai.score !== undefined && ai.score !== null)
+}).map(s => s.name))
 
 async function loadConfig() {
   try {
@@ -1024,11 +1106,16 @@ function stopPoll() { if (pollTimer !== undefined) { window.clearTimeout(pollTim
 async function startAi(steps?: string[]) {
   const w = curWork.value
   if (!w) { msg.value = '请选择作业（需先在「作业预览-学习通」下载作答/批语）'; return }
+  if (gradeJob.value) {
+    progress.value = `⏳ 已有${gradeJob.value.scope === 'class' ? '全班' : '逐生'}批阅任务在运行，`
+      + '请等待完成或点「⏹ 取消任务」后再发起新任务。'
+    return
+  }
   // D127：前置产物缺失时给**明确提示**（而不是把按钮置灰——灰按钮不告诉原因）
   const st = (steps && steps.length) ? steps : ['transcribe', 'evaluate']
   if (st.length === 1 && st[0] === 'evaluate') {
     const n = students.value.length
-    const done = students.value.filter((x) => !!drafts.value[x.key]?.ai?.transcript).length
+    const done = students.value.filter((x) => !!draftOf(x).ai?.transcript).length
     if (n && done === 0) {
       msg.value = '还没有任何转写：请先点「① 仅转写」（评阅必须建立在转写之上）'
       return
@@ -1077,32 +1164,40 @@ async function startAi(steps?: string[]) {
       ...(doForce ? { force: true } : {}),           // D171-T1：强制重做
       ...(allowPartial.value ? { allowPartial: true } : {}),   // D126-FIX：部分失败仍继续
     })
-    stopPoll()
+    stopPoll()      // 只停旧的 UI 轮询；任务统一交给 pollJob 持久化跟踪
+    let pollScope: GradeJobScope = 'class'
     if (start.kind === 'busy') {
-      progress.value = `⏳ ${start.error}（已接上该任务）`
+      pollScope = start.runningScope === 'student' ? 'student' : 'class'
+      const runningDesc = pollScope === 'class' ? '全班批阅' : '逐生批阅'
+      progress.value = `⏳ ${start.error}（未启动新任务，已接上正在运行的${runningDesc}任务）`
+    } else {
+      progress.value = `${jobName}已启动，等待引擎返回进度……`
     }
-    const jobId = start.jobId
-    const tick = async () => {
-      try {
-        const job = await fetchXxtLoginJob(props.engineAddr, props.token, jobId)
-        const lines = job.lines || []
-        if (job.status === 'running') {
-          progress.value = `${jobName}中：${(lines.slice(-1)[0] || '').slice(-140)}`
-          pollTimer = window.setTimeout(tick, 2000); return
-        }
-        busy.value = false
-        progress.value = (job.returncode ?? 0) === 0
-          ? (onlyTranscribe
-            ? '✅ AI 转写完成（转写内容已写入批阅草稿，可在下方逐生审核查看）'
-            : onlyEvaluate
-              ? '✅ AI 评阅完成（结果已写入本地批阅草稿，可在下方逐生审核）'
-              : '✅ 批阅完成（转写+评阅）。请在下方逐生审核，审完后点「📄 一键生成批阅报告」')
-          : `❌ ${jobName}失败：${extractJobError(lines.join('\n'))}`
-        await loadStudents()
-      } catch (e) { busy.value = false; progress.value = `状态查询失败：${String(e)}` }
+    // D240：全班任务与逐生任务共用同一套持久化/取消/结果解析逻辑。
+    // 旧实现全班任务用另一套 tick，既不落 localStorage，也不解析草稿写入错误，
+    // 导致“批阅其实跑了，但逐生审核看不到 AI 状态”时没有任何提示。
+    const res = await pollJob(start.jobId, jobName, '', pollScope)
+    await refreshAfterGrade()
+    if (res.ok && students.value.length) {
+      const withDraft = students.value.filter((s) => {
+        const d = draftOf(s)
+        return !!(d.ai?.comment || d.ai?.transcript || d.human?.used
+                  || (d.human?.reportImages?.length || 0) > 0)
+      }).length
+      if (withDraft === 0) {
+        progress.value += '；⚠ 引擎任务已结束，但逐生审核没有读到任何本地草稿。'
+          + '请点上方「🔄 读取状态」；若仍为空，请查看引擎任务日志中的草稿写入错误。'
+      } else if (onlyTranscribe) {
+        progress.value += '（可点下方「🔄 读取状态」核对；报告需点 ⑤）'
+      } else {
+        progress.value += '（报告需点下方「📄 一键生成批阅报告」）'
+      }
     }
-    void tick()
-  } catch (e) { busy.value = false; progress.value = `启动失败：${String(e)}` }
+  } catch (e) {
+    progress.value = `启动失败：${String(e)}`
+  } finally {
+    busy.value = false
+  }
 }
 /** D125：按段测试 LLM 配置（能在正式批阅前发现 base_url/key/model 错配）。 */
 async function testLlm() {
@@ -1722,11 +1817,24 @@ onMounted(async () => {
   await loadWorks()
   // D117：自动选中的作业同样要拉学生/草稿（否则「逐生审核」空白）
   if (workKey.value) void loadStudents()
-  // D219：刷新/切页后接上未完成的批阅任务（避免重复发起或误以为失败）
+  // D219/D240：刷新/切页后接上未完成的批阅任务（避免重复发起或误以为失败）。
+  // 全班任务也必须接上——旧实现只持久化逐生任务，导致刷新后教师以为全班批阅
+  // “没生效”，再从逐生行点「批阅」时才发现后台全班任务把所有人批完了。
   const pending = loadGradeJob()
   if (pending) {
     gradeJob.value = pending
-    void pollJob(pending.id, pending.label, pending.rowName)
+    busy.value = true
+    if (!pending.rowName) progress.value = `⏳ 正在接上后台${pending.scope === 'class' ? '全班' : '逐生'}批阅任务……`
+    void (async () => {
+      try {
+        await pollJob(pending.id, pending.label, pending.rowName, pending.scope)
+        await refreshAfterGrade()
+      } catch (e) {
+        progress.value = `接续批阅任务失败：${String(e)}`
+      } finally {
+        busy.value = false
+      }
+    })()
   }
 })
 </script>
@@ -1947,14 +2055,14 @@ onMounted(async () => {
       </p>
     </div>
       <!-- D125：分步批阅 —— 转录最慢最贵，先单独跑通再往下 -->
-      <button class="btn small" :disabled="busy" title="按段测试 LLM 配置（能立刻发现 base_url/key/model 错配）"
+      <button class="btn small" :disabled="busy || !!gradeJob" title="按段测试 LLM 配置（能立刻发现 base_url/key/model 错配）"
               @click="testLlm">🔍 测试配置</button>
-      <button class="btn small" :disabled="busy" title="只跑转录（发送作答图 → 得到文字转录）"
+      <button class="btn small" :disabled="busy || !!gradeJob" title="只跑转录（发送作答图 → 得到文字转录）"
               @click="startAi(['transcribe'])">① 仅转录</button>
-      <button class="btn small" :disabled="busy"
+      <button class="btn small" :disabled="busy || !!gradeJob"
               title="只跑批阅：基于已有转写出批语 + 打分（写进逐生审核草稿；要求已有转写产物）"
               @click="startAi(['evaluate'])">② 批阅</button>
-      <button class="btn" :disabled="busy"
+      <button class="btn" :disabled="busy || !!gradeJob"
               title="转写 + 批阅：先转写再出批语+打分（= ① + ②；不含报告，审核后再用下方「📄 一键生成批阅报告」）"
               @click="startAi(['transcribe', 'evaluate'])">▶ ③ 转写+批阅</button>
       <label class="hint" style="display:inline-flex; align-items:center; gap:4px; margin-left:8px"
@@ -1967,7 +2075,14 @@ onMounted(async () => {
         有学生转录失败时仍继续（默认中止）
       </label>
     </div>
-    <p v-if="progress" class="hint" style="margin-top:6px">
+    <p v-if="progress || gradeJob" class="hint" style="margin-top:6px"
+       :style="gradeJob ? 'color:#7a5c00' : ''">
+      <template v-if="gradeJob">
+        ⏳ 当前任务：{{ gradeJob.scope === 'class' ? '全班' : '逐生' }}批阅
+        <span v-if="gradeJob.rowName">（{{ gradeJob.rowName }}）</span>
+        · {{ gradeJob.label }}
+        <br />
+      </template>
       {{ progress }}
       <button v-if="gradeJob" class="btn small"
               style="margin-left:8px; border-color:#dc2626; color:#b91c1c"
@@ -2121,13 +2236,13 @@ onMounted(async () => {
             <td class="c">{{ draftOf(s).human?.used ? (draftOf(s).human.score ?? '✓') : '—' }}</td>
             <td class="c">{{ reportMode(s) }}</td>
             <td class="c" style="white-space:nowrap">
-              <button class="btn small" :disabled="rowBusy !== '' || !curWork"
+              <button class="btn small" :disabled="rowBusy !== '' || !curWork || busy || !!gradeJob"
                       :title="curWork ? '只转写这一名学生（不批语、不打分）' : '请先在 ③ 区选择作业'"
                       @click="runOne(s, 'transcribe')">转写</button>
-              <button class="btn small" :disabled="rowBusy !== '' || !curWork"
+              <button class="btn small" :disabled="rowBusy !== '' || !curWork || busy || !!gradeJob"
                       :title="curWork ? '用已有转写批阅这一名学生：出批语 + 打分（不改转写）' : '请先在 ③ 区选择作业'"
                       @click="runOne(s, 'evaluate')">批阅</button>
-              <button class="btn small" :disabled="rowBusy !== '' || !curWork"
+              <button class="btn small" :disabled="rowBusy !== '' || !curWork || busy || !!gradeJob"
                       :title="curWork ? '转写 + 批阅（出批语+打分）这一名学生' : '请先在 ③ 区选择作业'"
                       @click="runOne(s, 'full')">
                 {{ rowBusy === s.name ? '…' : '转写+批阅' }}

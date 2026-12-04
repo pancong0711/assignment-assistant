@@ -2855,6 +2855,13 @@ def grade(obj, task_path, pads_dir, images_dir, rerun, steps, allow_partial, xxt
             click.echo("__GRADE_SUMMARY__" + json.dumps(_es, ensure_ascii=False))
         except Exception:  # noqa: BLE001
             pass
+    # D240：草稿落盘结果——PWA 据此提示“批阅完成但逐生审核看不到状态”的真实原因。
+    _dp = rec.get("draft_persist") or {}
+    if _dp:
+        try:
+            click.echo("__DRAFT_PERSIST__" + json.dumps(_dp, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            pass
     # D178：整班批阅时若有学生被跳过，必须打出来（否则教师只看到"完成"却少了人）
     _skipped = rec.get("evaluate_skipped") or []
     if _skipped:
