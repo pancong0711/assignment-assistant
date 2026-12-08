@@ -90,10 +90,13 @@ async function downloadBrowserVersion() {
 }
 
 /** ⬇ 导出作业纸 JSON（下载 + 存清单） */
-function exportTaskpadJson() {
-  pad.saveToLibrary()
+async function exportTaskpadJson() {
+  const saved = await pad.saveToLibrary()
   downloadData(serializeTaskpad(pad.current), `${pad.current.id}.taskpad.json`, 'application/json')
-  status.value = `作业纸已导出（schema 同 docs/04 §1）。交付引擎执行：assist sheet make --task ${pad.current.id}.taskpad.json`
+  status.value = (saved.engineOk
+    ? '作业纸已导出并写入 engine tasks/'
+    : `⚠ 作业纸已下载/存入本浏览器，但引擎未连接，尚未写盘（${saved.error || '引擎离线'}）`)
+    + `。schema 同 docs/04 §1；交付引擎执行：assist sheet make --task ${pad.current.id}.taskpad.json`
 }
 
 /** 📦 导出全部（zip：tasks/*.taskpad.json + kb/*.xlsx + README） */

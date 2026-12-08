@@ -20,6 +20,8 @@ import {
 
 import { usePackStore } from '../stores/packs'
 import { useRosterStore } from '../stores/roster'
+import { pickReadFile } from '../lib/fsAccess'
+import { parseSheetSidecar, compareSheetSidecar, type SidecarCompareResult } from '../lib/sheetSidecar'
 
 const props = defineProps<{ engineAddr: string; token?: string }>()
 const taskpadStore = useTaskpadStore()
@@ -526,6 +528,77 @@ const auditSnapshotWarning = computed(() => {
   }
   return ''
 })
+
+/* ---------------- D245：整班打印 sidecar 读取与自动对照 ----------------
+ * 教师可能在打印后才想起核对“当时发给谁、谁是什么 tag、谁领了哪张作业纸”。
+ * 这里只读 sidecar，与当前 roster + 当前 tag 审计结果做只读对照，不改任何数据。 */
+const sidecarBusy = ref(false)
+const sidecarMsg = ref('')
+const sidecarCheck = ref<(SidecarCompareResult & {
+  fileName: string; generatedAt: string; sidecarPackName?: string
+}) | null>(null)
+
+/** 与 rosterTags 同口径找当前班级；找不到时回退当前 active 班级。 */
+function compareRosterStudents(): Array<{ name: string; number?: string; tag?: string }> {
+  const dir = curWorkDir.value
+  if (!dir) return rosterStore.students || []
+  const tail = dir.split('/').filter(Boolean).pop() || dir
+  const list = rosterStore.classList || []
+  const cls = list.find((c) => c.id === dir || c.name === dir)
+    || list.find((c) => c.id === tail || c.name === tail)
+    || list.find((c) => dir.includes(c.name) || c.name.includes(tail))
+  const students = cls ? rosterStore.classes[cls.id]?.students : rosterStore.students
+  return (students || []).map((x) => ({ name: x.name, number: x.number, tag: x.tag }))
+}
+
+async function comparePrintedSidecar() {
+  const f = await pickReadFile('.json,application/json')
+  if (!f) return
+  sidecarBusy.value = true
+  sidecarMsg.value = ''
+  try {
+    const sidecar = parseSheetSidecar(JSON.parse(await f.text()))
+    const auditRows: Record<string, { auditTag?: string; auditPadId?: string
+      rosterTag?: string; currentRosterTag?: string }> = {}
+    for (const [name, a] of Object.entries(auditRow.value)) {
+      const r = a as any
+      auditRows[name] = {
+        ...(r.auditTag ? { auditTag: String(r.auditTag) } : {}),
+        ...(r.auditPadId ? { auditPadId: String(r.auditPadId) } : {}),
+        ...(r.rosterTag != null ? { rosterTag: String(r.rosterTag) } : {}),
+        ...(r.currentRosterTag != null ? { currentRosterTag: String(r.currentRosterTag) } : {}),
+      }
+    }
+    const result = compareSheetSidecar({
+      sidecar,
+      currentPackId: packId.value || padId.value || resolvedScope.value || '',
+      rosterStudents: compareRosterStudents(),
+      auditRows,
+    })
+    sidecarCheck.value = { ...result, fileName: f.name, generatedAt: sidecar.generatedAt,
+                           ...(sidecar.packName ? { sidecarPackName: sidecar.packName } : {}) }
+    const c = result.counts
+    sidecarMsg.value = `📄 已对照 ${f.name}：${result.checked} 人；`
+      + `当前 roster tag 变更 ${c.tagChangedCurrent}、快照/审计 tag 变更 ${c.tagChangedSnapshot}、`
+      + `作业纸冲突 ${c.padConflict}、名单缺失 ${c.missingCurrent}`
+      + (result.packMismatch ? `；⚠ sidecar 包 ${result.sidecarPackId} 与当前包 ${result.currentPackId} 不同` : '')
+    if (!auditMeta.value?.generatedAt) {
+      sidecarMsg.value += '；尚未运行 tag 审计，因此只核对了名单与 tag，未核对实际作业纸'
+    }
+  } catch (e) {
+    sidecarMsg.value = `❌ sidecar 读取失败：${String((e as Error).message || e)}`
+  } finally { sidecarBusy.value = false }
+}
+
+function sidecarIssueLabel(issue: string): string {
+  const m: Record<string, string> = {
+    'missing-current': '当前 roster 无此人',
+    'tag-changed-current': '当前 roster tag 已变',
+    'tag-changed-snapshot': '审计快照 tag 不一致',
+    'pad-conflict': '打印变体 ≠ 审计作业纸',
+  }
+  return m[issue] || issue
+}
 
 /** 审计候选集 = **当前作业包内**的作业纸（教师 D2：不跨包）。
  *
@@ -2125,6 +2198,9 @@ onMounted(async () => {
         <button v-if="auditMeta?.generatedAt" class="btn small" :disabled="auditBusy"
                 title="把整包快照恢复到上次修改之前（改前会自动再存一份当前状态）"
                 @click="undoAudit()">↩ 整包撤销</button>
+        <button class="btn small" :disabled="sidecarBusy"
+                title="读取「班级与标签 → 整班打印/下载 HTML」自动生成的追溯 JSON，对照当前 roster 与 tag 审计结果（只读）"
+                @click="comparePrintedSidecar()">📄 {{ sidecarBusy ? '对照中…' : '读取打印 sidecar 对照' }}</button>
         <span class="hint" style="margin:0" :title="auditMeta?.engine || ''">
           <template v-if="auditMsg">{{ auditMsg }}</template>
           <template v-else-if="auditMeta?.generatedAt">
@@ -2133,6 +2209,7 @@ onMounted(async () => {
           <template v-else>未审计 · 审计只比对当前作业包内的作业纸题目</template>
         </span>
       </div>
+      <p v-if="sidecarMsg" class="hint" style="margin:2px 0 6px">{{ sidecarMsg }}</p>
 
       <p v-if="auditMeta?.generatedAt && auditSnapshotWarning" class="audit-warn"
          style="margin:2px 0 6px">
@@ -2636,6 +2713,55 @@ onMounted(async () => {
       @saved="loadStudents"
       @notify="(m) => { progress = String(m) }"
     />
+
+    <!-- D245：打印 sidecar 自动对照结果（只读；不写快照/不改 tag） -->
+    <div v-if="sidecarCheck" class="mask" @click.self="sidecarCheck = null">
+      <div class="dlg" style="width:min(980px, 96vw); max-height:88vh; overflow:auto">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+          <h4 style="margin:0">📄 打印 sidecar 对照</h4>
+          <span class="hint" style="margin:0">{{ sidecarCheck.fileName }} · 生成于 {{ sidecarCheck.generatedAt || '—' }}</span>
+          <button class="btn small" style="margin-left:auto" @click="sidecarCheck = null">✕</button>
+        </div>
+        <p class="hint" style="margin:6px 0">
+          sidecar 包：<code>{{ sidecarCheck.sidecarPackId || '（无）' }}</code>
+          <template v-if="sidecarCheck.sidecarPackName">（{{ sidecarCheck.sidecarPackName }}）</template>
+          · 当前对照包：<code>{{ sidecarCheck.currentPackId || '（未选择）' }}</code>
+          · 共 {{ sidecarCheck.checked }} 人
+        </p>
+        <p v-if="sidecarCheck.packMismatch" class="audit-warn">
+          ⚠ 这份 sidecar 不是当前所选作业包生成的。下面的人员 tag 可以对照，但作业纸/变体结论不可直接采信。
+        </p>
+        <p class="hint" style="margin:4px 0">
+          当前 roster tag 变更 <b>{{ sidecarCheck.counts.tagChangedCurrent }}</b> ·
+          审计快照 tag 不一致 <b>{{ sidecarCheck.counts.tagChangedSnapshot }}</b> ·
+          作业纸冲突 <b>{{ sidecarCheck.counts.padConflict }}</b> ·
+          当前名单缺失 <b>{{ sidecarCheck.counts.missingCurrent }}</b> ·
+          完全一致 <b>{{ sidecarCheck.counts.clean }}</b>
+        </p>
+        <p v-if="sidecarCheck.unboundTags.length" class="audit-warn">
+          当时未绑定作业纸的 tag：{{ sidecarCheck.unboundTags.join('、') }}
+        </p>
+        <p v-if="!sidecarCheck.rows.length" class="hint" style="color:#15803d">
+          ✅ 未发现差异（sidecar 中的学生 tag / 作业纸与当前 roster、审计结果一致）。
+        </p>
+        <table v-else class="grid" style="font-size:12px">
+          <thead><tr><th>姓名</th><th>学号</th><th>打印 tag</th><th>当前 roster tag</th><th>审计 tag</th><th>打印作业纸</th><th>审计作业纸</th><th>差异</th></tr></thead>
+          <tbody>
+            <tr v-for="r in sidecarCheck.rows" :key="r.name + '\u0000' + (r.number || '')">
+              <td>{{ r.name }}</td><td>{{ r.number || '—' }}</td>
+              <td>{{ r.printedTag || '—' }}</td><td>{{ r.currentTag || '—' }}</td>
+              <td>{{ r.auditTag || '—' }}</td><td>{{ r.printedPadId || '—' }}</td>
+              <td>{{ r.auditPadId || '—' }}</td>
+              <td style="color:#b91c1c">{{ r.issues.map(sidecarIssueLabel).join('；') }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="hint" style="margin-top:8px">
+          说明：sidecar 是“当时打印了什么”的只读证据；本对照不会修改快照/tag。若要修正批次 tag，
+          仍应到「班级与标签 → 关联作业包 → 刷新快照」并按确认流程操作。
+        </p>
+      </div>
+    </div>
 
     <!-- D173：tag 判定详情（逐题对照 + 判据 + 人工确认 + 历史） -->
     <div v-if="auditDetail" class="mask" @click.self="auditDetail = null">

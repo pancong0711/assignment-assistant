@@ -14,9 +14,9 @@ import {
   fetchMaterialsExtractInfo, fetchMaterialsSuggestDiagnostics, testLlmStages,
   fetchMaterialsTranscribePrompt, type MaterialsTranscribePrompt,
   removeMaterialsFile, restoreMaterialsFile, suggestMaterials, transcribeMaterials,
-  uploadMaterialsFiles,
+  uploadMaterialsFiles, integrateMaterials, fetchCourseKnowledge, confirmCourseKnowledge,
   fetchLlmConfig, type LlmProvider, type MaterialsExtractInfo,
-  type MaterialsSuggestDiagnostics,
+  type MaterialsSuggestDiagnostics, type CourseKnowledgeSummary,
   type MaterialsChap, type MaterialsFile,
 } from '../lib/engineClient'
 
@@ -244,8 +244,18 @@ const diagMsg = ref('')
 const suggestErr = ref<Record<string, any> | null>(null)
 const modelTesting = ref<'' | 'transcribe' | 'knowledge'>('')
 const modelTestMsg = ref('')
-const pendingConfirm = ref<{ preview: string; terms: string[]; hasConfirmed: boolean } | null>(null)
+const pendingConfirm = ref<{ preview: string; terms: string[]; hasConfirmed: boolean
+                             usedIntegration?: boolean } | null>(null)
 const confirmOverwrite = ref(false)
+
+/* D238：多文件建议先累加；再显式点 AI 整合做概念级去重。 */
+const integrationBusy = ref<'' | 'chapter' | 'course'>('')
+const integrationMsg = ref('')
+const course = ref<CourseKnowledgeSummary>({})
+const courseMsg = ref('')
+const pendingCourseConfirm = ref<{ preview: string; terms: number
+                                   hasConfirmed: boolean } | null>(null)
+const courseOverwrite = ref(false)
 
 function diagText(): string {
   return JSON.stringify(suggestDiag.value || {}, null, 2)
@@ -429,10 +439,12 @@ async function doSuggest() {
       const nTerms = r?.term_count ?? 0
       const basis = r?.source?.basis === 'transcript' ? '转写文本'
         : r?.source?.basis === 'vision' ? '视觉直读' : '原文文字层'
-      stepMsg.value = `✅ 已生成 AI 建议：${nTerms} 个知识点（来源 ${nFiles} 个文件，${mode}）`
-        + `；识别依据：${basis}`
+      stepMsg.value = `✅ 本次 AI 建议：${nTerms} 个知识点（来源 ${nFiles} 个文件，${mode}；依据：${basis}）`
+        + `；${r?.replacedBatch ? '已替换同文件集合的旧批次' : '已作为新批次累加'}`
+        + `，本章候选池现有 ${r?.batch_count || 1} 个批次 / ${r?.raw_term_count || nTerms} 条原始候选`
+        + `（术语级去重后 ${r?.merged_term_count || nTerms} 条）`
         + `；实际使用：${r?.provider || effectiveProviderName.value} / ${r?.model || effectiveModelName.value}`
-        + '。尚未生效，请核对后点「③ 确认生效」。'
+        + '。尚未生效：请点「③ AI 整合去重（本章）」后核对，再点「④ 确认生效」。'
     } else {
       suggestErr.value = {
         error: r?.error || '知识点识别失败',
@@ -484,7 +496,7 @@ async function askConfirm() {
     confirmOverwrite.value = false
     pendingConfirm.value = {
       preview: String(r.preview || ''), terms: r.terms || [],
-      hasConfirmed: !!r.hasConfirmed,
+      hasConfirmed: !!r.hasConfirmed, usedIntegration: !!r.usedIntegration,
     }
   } catch (e) {
     stepMsg.value = `读取建议失败：${String((e as Error).message || e)}`
@@ -511,6 +523,119 @@ async function confirmApply() {
     stepMsg.value = `确认失败：${String((e as Error).message || e)}`
   } finally { stepBusy.value = '' }
 }
+
+/** D238：本章建议已按文件批次累加；AI 整合再做概念级去重。 */
+async function doIntegrateChapter() {
+  if (!active.value) return
+  const c = cur.value
+  const raw = Number(c?.rawTermCount || 0)
+  if (!raw) {
+    stepMsg.value = '本章还没有 AI 建议批次。请先勾选文件点「② AI 建议知识点」。'
+    return
+  }
+  if (!window.confirm(
+    `将把本章 ${c?.rawBatchCount || 0} 个建议批次、${raw} 条候选知识点交给 AI 做概念级整合。\n`
+    + '同一概念的不同叫法会合并，来源/证据/章节会保留；未命中候选会兜底保留，不静默删除。\n'
+    + `模型：${suggestModelLabel.value}\n这会调用模型并产生费用，继续？`)) return
+  integrationBusy.value = 'chapter'
+  integrationMsg.value = ''
+  try {
+    const r = await integrateMaterials(settings.engineUrl, settings.engineToken, {
+      scope: 'chapter', chap: active.value,
+      provider: suggestProvider.value, model: suggestModel.value.trim(),
+    })
+    if (!r?.ok) {
+      integrationMsg.value = `❌ ${r?.error || 'AI 整合失败'}`
+        + (r?.detail ? `：${r.detail}` : '')
+      return
+    }
+    integrationMsg.value = `✅ 本章 AI 整合完成：${r.raw_term_count || raw} 条候选 → `
+      + `${r.term_count || 0} 个概念；已写候选，尚未生效。`
+    await refresh()
+  } catch (e) {
+    integrationMsg.value = `AI 整合失败：${String((e as Error).message || e)}`
+  } finally { integrationBusy.value = '' }
+}
+
+async function refreshCourse() {
+  try {
+    course.value = await fetchCourseKnowledge(settings.engineUrl, settings.engineToken, false)
+  } catch {
+    course.value = {}
+  }
+}
+
+/** D238：全课程整合键 —— 汇总所有章节建议，一次做跨章概念级去重。 */
+async function doIntegrateCourse() {
+  if (!window.confirm(
+    '将汇总所有章节的 AI 建议知识点，做全课程概念级整合/去重。\n'
+    + '这会调用模型并产生费用；结果先作为候选，需教师预览后确认才生效。\n'
+    + `模型：${suggestModelLabel.value}\n继续？`)) return
+  integrationBusy.value = 'course'
+  courseMsg.value = ''
+  try {
+    const r = await integrateMaterials(settings.engineUrl, settings.engineToken, {
+      scope: 'course', provider: suggestProvider.value, model: suggestModel.value.trim(),
+    })
+    if (!r?.ok) {
+      courseMsg.value = `❌ ${r?.error || '课程级 AI 整合失败'}`
+        + (r?.detail ? `：${r.detail}` : '')
+      return
+    }
+    courseMsg.value = `✅ 全课程整合完成：${r.raw_term_count || 0} 条原始候选 → `
+      + `${r.term_count || 0} 个课程概念；请预览并确认。`
+    await refreshCourse()
+    await askConfirmCourse()
+  } catch (e) {
+    courseMsg.value = `课程级 AI 整合失败：${String((e as Error).message || e)}`
+  } finally { integrationBusy.value = '' }
+}
+
+async function askConfirmCourse() {
+  try {
+    const r = await fetchCourseKnowledge(settings.engineUrl, settings.engineToken, true)
+    if (!r?.ok || !r.hasCandidate) {
+      courseMsg.value = `❌ ${r?.error || '还没有课程级整合候选；请先执行「AI 整合全课程知识点」'}`
+      return
+    }
+    course.value = r
+    courseOverwrite.value = false
+    pendingCourseConfirm.value = {
+      preview: String(r.preview || ''),
+      terms: Number(r.termCount || 0),
+      hasConfirmed: !!r.hasConfirmed,
+    }
+  } catch (e) {
+    courseMsg.value = `读取课程知识点候选失败：${String((e as Error).message || e)}`
+  }
+}
+
+async function confirmApplyCourse() {
+  const p = pendingCourseConfirm.value
+  pendingCourseConfirm.value = null
+  if (!p) return
+  if (p.hasConfirmed && !courseOverwrite.value) {
+    courseMsg.value = '已有课程知识点集合：如需覆盖请勾选「覆盖已有集合」'
+    return
+  }
+  try {
+    const r = await confirmCourseKnowledge(settings.engineUrl, settings.engineToken, {
+      confirm: 'teacher:pwa', force: courseOverwrite.value,
+    })
+    if (!r?.ok) {
+      courseMsg.value = `❌ ${r?.error || '确认课程知识点集合失败'}`
+      return
+    }
+    const v = r.vocab || {}
+    courseMsg.value = `✅ 已确认课程知识点集合：${r.terms || p.terms} 个概念；`
+      + `受控词表新增 ${(v.added || []).length}，更新 ${(v.updated || []).length}`
+      + `${(v.conflicts || []).length ? `，别名冲突 ${(v.conflicts || []).length}` : ''}。`
+    await refresh()
+    await refreshCourse()
+  } catch (e) {
+    courseMsg.value = `确认失败：${String((e as Error).message || e)}`
+  }
+}
 const fileInput = ref<HTMLInputElement | null>(null)
 
 const cur = computed(() => chaps.value.find((c) => c.chap === active.value) || null)
@@ -525,6 +650,7 @@ async function refresh() {
     root.value = r.root || ''
     if (!active.value && chaps.value.length) active.value = chaps.value[0]!.chap
     if (active.value) await showKnowledge(active.value)
+    await refreshCourse()
   } catch (e) {
     msg.value = `读取失败：${String((e as Error).message || e)}（引擎是否在线？）`
   } finally { loading.value = false }
@@ -758,7 +884,11 @@ function fmtBytes(n: number): string {
 /** 章节状态标签：让教师一眼看出"卡在哪一步"。 */
 function stateOf(c: MaterialsChap): { text: string; color: string } {
   if (c.hasConfirmed) return { text: '✅ 已生效', color: '#14532d' }
-  if (c.hasAiSuggest) return { text: '待确认', color: '#b45309' }
+  if (c.hasAiSuggest) {
+    return c.hasIntegration
+      ? { text: '待确认（已整合）', color: '#b45309' }
+      : { text: '建议待整合', color: '#b45309' }
+  }
   if (c.extracted > 0) return { text: '已抽取', color: '#1d4ed8' }
   if (c.sources > 0) return { text: '待抽取', color: '#6b7280' }
   return { text: '空章节', color: '#9ca3af' }
@@ -769,8 +899,9 @@ function nextStep(c: MaterialsChap): string {
   if (!c.sources) return `把 PPT/PDF 放进 ${root.value}/${c.chap}/_source/`
   if (!c.extracted) return `assist materials extract --chap ${c.chap}`
   if (!c.hasAiSuggest) return `assist materials suggest --chap ${c.chap}`
+  if (!c.hasIntegration) return `assist materials integrate --chap ${c.chap}（先合并批次，再做概念级去重）`
   if (!c.hasConfirmed) return `assist materials confirm --chap ${c.chap}`
-  return '已完成：summary 批阅会以此为依据'
+  return '已完成：本章清单将用于 summary 批阅；课程集可由上方按钮整合'
 }
 
 /* D164：从 Atopia 复制解析产物（必须预览全文 + 教师确认） */
@@ -849,11 +980,12 @@ defineExpose({ refresh })
 
 <template>
   <div class="wrap">
-    <h2 style="margin:0 0 6px">课堂资料（章节知识点清单）</h2>
+    <h2 style="margin:0 0 6px">课堂资料（多文件知识点整合）</h2>
     <p class="hint" style="margin-top:0">
-      `summary` 类作业的批阅依据。资料放在
-      <code>{{ root || '<workspace>/materials' }}/&lt;章节&gt;/_source/</code>，
-      用 CLI 抽取与确认（本页只读，避免误改生效清单）。
+      资料放在 <code>{{ root || '<workspace>/materials' }}/&lt;章节&gt;/_source/</code>。
+      <b>② AI 建议</b> 会按文件集合把建议<b>累加</b>到本章候选池（同文件重跑只替换自己的批次）；
+      <b>③ AI 整合</b> 再按概念含义合并/去重；确认后本章清单用于 `summary` 批阅，
+      全课程整合确认后写入课程知识点集合与受控词表，供题目/作答步骤关联分析。
     </p>
 
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0">
@@ -866,6 +998,37 @@ defineExpose({ refresh })
       </button>
       <button class="btn" :disabled="loading" @click="refresh">刷新</button>
       <span v-if="msg" class="hint" style="margin:0">{{ msg }}</span>
+    </div>
+
+    <!-- D238：课程级知识点集合（跨章节汇总 → AI 语义整合 → 教师确认） -->
+    <div style="margin:8px 0 12px; padding:10px; border:1px solid var(--c-border);
+         border-radius:8px; background:#f8fafc">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+        <b style="font-size:14px">🌐 课程知识点集合（跨章节）</b>
+        <button class="btn primary" :disabled="integrationBusy !== '' || stepBusy !== ''"
+                @click="doIntegrateCourse"
+                title="汇总所有章节的 AI 建议，做跨章概念级合并/去重；结果先预览再确认">
+          {{ integrationBusy === 'course' ? '全课程整合中…' : 'AI 整合全课程知识点' }}
+        </button>
+        <button class="btn" :disabled="!course.hasCandidate" @click="askConfirmCourse">
+          预览并确认课程集合
+        </button>
+        <span class="hint" style="margin:0">
+          <template v-if="course.hasConfirmed">✅ 已确认（{{ course.confirmedAt || '—' }}）</template>
+          <template v-else-if="course.hasCandidate">候选 {{ course.termCount || 0 }} 个概念 / 原始 {{ course.rawTermCount || 0 }} 条，待确认</template>
+          <template v-else>尚无课程级整合候选</template>
+        </span>
+        <span v-if="courseMsg" class="hint" style="margin:0; white-space:pre-wrap">{{ courseMsg }}</span>
+      </div>
+      <p class="hint" style="margin:6px 0 0">
+        整合键会按<b>概念含义</b>合并同义/别名/跨章重复，并保留来源文件、章节、证据与稳定 id；
+        未命中候选会自动兜底保留，不静默丢点。确认后同步到
+        <code>knowledge-terms.json</code>，后续题目标签与作答步骤分析统一使用这套概念。
+      </p>
+      <details v-if="course.hasCandidate && course.preview" style="margin-top:6px">
+        <summary class="hint" style="cursor:pointer">查看课程整合候选原文</summary>
+        <pre class="md" style="max-height:260px">{{ course.preview }}</pre>
+      </details>
     </div>
 
     <div v-if="!loading && !chaps.length" class="empty">
@@ -1096,9 +1259,17 @@ defineExpose({ refresh })
           </button>
           <span class="hint" style="margin:0">转写将使用：{{ transcribeModelLabel }}</span>
           <span class="hint" style="margin:0">知识点识别将使用：{{ suggestModelLabel }}</span>
-          <button class="btn primary" :disabled="stepBusy !== '' || !cur.hasAiSuggest"
-                  @click="askConfirm">
-            {{ stepBusy === 'confirm' ? '处理中…' : '③ 确认生效' }}
+          <button class="btn"
+                  :disabled="stepBusy !== '' || integrationBusy !== '' || !cur.hasAiSuggest"
+                  @click="doIntegrateChapter"
+                  title="把本章多批 AI 建议按概念含义合并/去重；不自动生效">
+            {{ integrationBusy === 'chapter' ? 'AI 整合中…' : '③ AI 整合去重（本章）' }}
+          </button>
+          <button class="btn primary"
+                  :disabled="stepBusy !== '' || !cur.hasAiSuggest || !cur.hasIntegration"
+                  @click="askConfirm"
+                  :title="!cur.hasIntegration ? '请先执行「③ AI 整合去重（本章）」' : '确认后成为 summary 批阅依据'">
+            {{ stepBusy === 'confirm' ? '处理中…' : '④ 确认生效' }}
           </button>
           <button class="btn" :disabled="atopiaBusy" @click="askCopyFromAtopia"
                   title="把 Atopia 工作区里该特征名的解析产物复制进来（会先预览全文）">
@@ -1109,6 +1280,13 @@ defineExpose({ refresh })
           ⚠ {{ suggestStageWarning }}
         </p>
         <p v-if="stepMsg" class="hint" style="margin:2px 0; white-space:pre-wrap">{{ stepMsg }}</p>
+        <p v-if="integrationMsg" class="hint" style="margin:2px 0; white-space:pre-wrap;
+           color:#14532d">{{ integrationMsg }}</p>
+        <p v-if="cur.hasAiSuggest" class="hint" style="margin:2px 0">
+          本章建议池：{{ cur.rawBatchCount || 0 }} 个批次 / {{ cur.rawTermCount || 0 }} 条原始候选
+          <template v-if="cur.hasIntegration">→ ✅ 已整合为 {{ cur.integratedTerms || 0 }} 个概念</template>
+          <template v-else>→ 尚未做概念级整合（不同文件已先行累加）</template>
+        </p>
         <div v-if="suggestErr" style="margin:6px 0; padding:8px; border:1px solid #f0a0a0;
              border-radius:6px; background:#fff5f5">
           <p style="margin:0 0 4px; font-weight:600; color:#b00020">AI 建议知识点失败 · 完整错误信息</p>
@@ -1290,6 +1468,29 @@ defineExpose({ refresh })
         <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:6px">
           <button class="btn" @click="pendingConfirm = null">取消</button>
           <button class="btn primary" @click="confirmApply">我确认生效</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- D238：课程知识点集合确认 —— 同样先看全文，再冻结并同步词表 -->
+    <div v-if="pendingCourseConfirm" class="mask">
+      <div class="dlg wide">
+        <h3 style="margin:0 0 8px">确认课程知识点集合？</h3>
+        <p class="hint" style="margin:0 0 6px">
+          将冻结 {{ pendingCourseConfirm.terms }} 个课程概念为
+          <code>课程知识点.md</code> / <code>课程知识点集合.json</code>，
+          并幂等同步到 <code>knowledge-terms.json</code>。后续题目标签、作答步骤关联与
+          得失分分析都以这套规范名为准。
+        </p>
+        <pre class="md" style="max-height:320px">{{ pendingCourseConfirm.preview }}</pre>
+        <label v-if="pendingCourseConfirm.hasConfirmed" style="display:flex; gap:6px;
+               align-items:center; font-size:13px; margin:6px 0">
+          <input v-model="courseOverwrite" type="checkbox" />
+          覆盖已有课程知识点集合（会记 journal）
+        </label>
+        <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:6px">
+          <button class="btn" @click="pendingCourseConfirm = null">取消</button>
+          <button class="btn primary" @click="confirmApplyCourse">我确认课程集合</button>
         </div>
       </div>
     </div>

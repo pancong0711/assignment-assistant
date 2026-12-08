@@ -1856,13 +1856,23 @@ export async function saveTagsSnapshot(
     source?: string; force?: boolean },
 ): Promise<{ ok?: boolean; path?: string; count?: number; created?: boolean
              skipped?: string; error?: string }> {
-  const res = await fetch(engineUrlWithToken(
-    normalizeEngineAddr(engineAddr), '/roster/tags-snapshot', token), {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
+  const base = normalizeEngineAddr(engineAddr)
+  let res: Response
+  try {
+    res = await fetch(engineUrlWithToken(base, '/roster/tags-snapshot', token), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  } catch (e) {
+    // 引擎离线/被防火墙拦截，或旧引擎在该路由上异常断流：给出可操作信息，
+    // 不再把浏览器底层的裸 "Failed to fetch" 直接抛给教师。
+    return { ok: false,
+             error: `引擎未连接或快照接口中断（${base}）：${String((e as Error)?.message || e)}` }
+  }
   const o = (await res.json().catch(() => ({}))) as any
-  if (!res.ok && !o?.error) throw new Error(`HTTP ${res.status}`)
+  if (!res.ok && !o?.error) {
+    return { ok: false, error: `快照接口 HTTP ${res.status}（引擎可能版本过旧或写盘失败）` }
+  }
   return o
 }
 
@@ -2979,6 +2989,36 @@ export interface MaterialsChap {
   chars: number
   hasAiSuggest: boolean
   hasConfirmed: boolean
+  /** D238：是否已完成概念级 AI 整合；raw* 是本轮合并后的建议池统计。 */
+  hasIntegration?: boolean
+  integrationStatus?: string
+  integratedTerms?: number
+  rawTermCount?: number
+  rawBatchCount?: number
+}
+
+/** D238：章节/课程 AI 整合结果。 */
+export interface MaterialsIntegrationResult {
+  ok?: boolean; scope?: 'chapter' | 'course'; chap?: string
+  error?: string; detail?: string; errorType?: string
+  term_count?: number; raw_term_count?: number; candidate_term_count?: number
+  batch_count?: number; chapters?: string[]
+  provider?: string; model?: string
+  knowledge?: Array<Record<string, any>>
+  logic?: Array<Record<string, any>>
+  diagnostics?: Record<string, any>
+}
+
+/** D238：课程知识点集合候选/确认状态。 */
+export interface CourseKnowledgeSummary {
+  ok?: boolean; error?: string
+  hasCandidate?: boolean; hasConfirmed?: boolean
+  termCount?: number; rawTermCount?: number; candidateTermCount?: number
+  chapters?: string[]; generatedAt?: string; confirmedAt?: string
+  provider?: string; model?: string
+  preview?: string
+  knowledge?: Array<Record<string, any>>
+  logic?: Array<Record<string, any>>
 }
 
 export async function fetchMaterialsList(
@@ -2993,6 +3033,9 @@ export async function fetchMaterialsKnowledge(
 ): Promise<{ ok?: boolean; chap?: string; terms?: string[]; markdown?: string
              /** D138：`{主题: [术语...]}`（两层分类；无主题时为 {"其他": [...]}） */
              topics?: Record<string, string[]>
+             hasAiSuggest?: boolean; hasIntegration?: boolean
+             integrationStatus?: string; integratedTerms?: number
+             rawTermCount?: number; rawBatchCount?: number
              error?: string }> {
   const base = normalizeEngineAddr(engineAddr)
   const qs = new URLSearchParams({ chap })
@@ -3452,6 +3495,8 @@ export async function suggestMaterials(
 ): Promise<{ ok?: boolean; error?: string; detail?: string; errorType?: string
              httpStatus?: number; rawResponse?: string
              chap?: string; term_count?: number; knowledge?: any[]
+             batch_count?: number; raw_term_count?: number; merged_term_count?: number
+             replacedBatch?: boolean
              provider?: string; model?: string
              diagnostics?: MaterialsSuggestDiagnostics & { request?: Record<string, unknown> }
              source?: { files?: number; fileNames?: string[]; mode?: string
@@ -3517,7 +3562,7 @@ export async function transcribeMaterials(
 export async function fetchMaterialsSuggestPreview(
   engineAddr: string, token: string | undefined, chap: string,
 ): Promise<{ ok?: boolean; error?: string; hasAiSuggest?: boolean; hasConfirmed?: boolean
-             preview?: string; terms?: string[] }> {
+             usedIntegration?: boolean; preview?: string; terms?: string[] }> {
   const base = normalizeEngineAddr(engineAddr)
   const qs = new URLSearchParams({ chap })
   return (await getJson2(engineUrlWithToken(
@@ -3533,6 +3578,49 @@ export async function confirmMaterials(
   const res = await fetch(engineUrlWithToken(base, '/materials/confirm', token), {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chap, confirm: opts.confirm, force: !!opts.force }),
+  })
+  const o = (await res.json().catch(() => ({}))) as any
+  if (!res.ok && !o?.error) throw new Error(`HTTP ${res.status}`)
+  return o
+}
+
+/** D238：AI 概念级整合/去重（章级或全课程；只写候选，不自动生效）。 */
+export async function integrateMaterials(
+  engineAddr: string, token: string | undefined,
+  opts: { scope: 'chapter' | 'course'; chap?: string; provider?: string; model?: string },
+): Promise<MaterialsIntegrationResult> {
+  const base = normalizeEngineAddr(engineAddr)
+  const res = await fetch(engineUrlWithToken(base, '/materials/integrate', token), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      scope: opts.scope, chap: opts.chap || '',
+      provider: opts.provider || '', model: opts.model || '',
+    }),
+  })
+  const o = (await res.json().catch(() => ({}))) as any
+  if (!res.ok && !o?.error) throw new Error(`HTTP ${res.status}`)
+  return o
+}
+
+/** D238：课程知识点集合候选预览/确认状态。 */
+export async function fetchCourseKnowledge(
+  engineAddr: string, token: string | undefined, preview = true,
+): Promise<CourseKnowledgeSummary> {
+  const base = normalizeEngineAddr(engineAddr)
+  return (await getJson2(engineUrlWithToken(
+    base, `/materials/course-knowledge?preview=${preview ? '1' : '0'}`, token))) as any
+}
+
+/** D238：教师确认课程知识点集合（冻结 md/json + 同步受控词表）。 */
+export async function confirmCourseKnowledge(
+  engineAddr: string, token: string | undefined,
+  opts: { confirm: string; force?: boolean },
+): Promise<{ ok?: boolean; error?: string; terms?: number
+             vocab?: Record<string, any>; json?: string; confirmedAt?: string }> {
+  const base = normalizeEngineAddr(engineAddr)
+  const res = await fetch(engineUrlWithToken(base, '/materials/course-confirm', token), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: opts.confirm, force: !!opts.force }),
   })
   const o = (await res.json().catch(() => ({}))) as any
   if (!res.ok && !o?.error) throw new Error(`HTTP ${res.status}`)

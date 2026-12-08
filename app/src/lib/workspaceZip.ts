@@ -22,6 +22,8 @@ export interface ExportZipInput {
   figFiles?: Array<{ path: string; data: Blob | ArrayBuffer }>
   /** 作业纸 JSON 文本（可多个） */
   taskpads?: Array<{ name: string; json: string }>
+  /** 额外白名单文件（如 pwa/browser-data.json 离线项目包） */
+  extraFiles?: Array<{ path: string; data: string | Blob | ArrayBuffer }>
   meta?: Record<string, unknown>
 }
 
@@ -36,6 +38,11 @@ export async function buildWorkspaceZip(input: ExportZipInput): Promise<Blob> {
   }
   for (const t of input.taskpads ?? []) {
     zip.file(`tasks/${t.name.replace(/^\/+/, '')}`, t.json)
+  }
+  for (const f of input.extraFiles ?? []) {
+    const path = f.path.replace(/^\/+/, '')
+    if (!isAllowedEntry(path)) continue
+    zip.file(path, f.data)
   }
   zip.file('manifest.json', JSON.stringify({
     app: 'assignment-assistant',

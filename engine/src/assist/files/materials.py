@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -38,6 +39,12 @@ INDEX = "索引.json"
 KNOW_MD = "知识点清单.md"
 KNOW_AI = "知识点清单.ai.json"
 KNOW_JOURNAL = "知识点清单.journal.jsonl"
+# D238：课程级知识点集合（跨章节；_course 不是资料章节，不要求 _source/）
+COURSE = "_course"
+COURSE_KNOW_AI = "课程知识点.ai.json"
+COURSE_KNOW_MD = "课程知识点.md"
+COURSE_KNOW_JSON = "课程知识点集合.json"
+COURSE_KNOW_JOURNAL = "课程知识点.journal.jsonl"
 TRASH = "_trash"
 # D155：资料类型（只影响 `_source/<类型>/` 子目录与索引标注）
 KINDS = {"plan": "授课计划", "ppt": "PPT/讲义", "textbook": "教材", "other": "其他"}          # D134-T3：remove 的回收站（**不真删**）
@@ -1080,13 +1087,267 @@ def build_knowledge_prompt(text: str, *, chap: str, terms: "list[str] | None" = 
     return "\n\n".join(parts)
 
 
+# ---------------- D238：多文件建议合并 + AI 语义整合 ----------------
+# 设计口径：
+# 1. 每次「AI 建议知识点」先落成一个批次（按所选文件集合去重覆盖），
+#    不同文件/不同批次的建议**累加**，不再互相覆盖；
+# 2. 「AI 整合」再把这些批次做概念级合并（同义、别名、简写、跨章重复），
+#    输出带稳定 id / 来源 / 别名 / 证据的课程级知识点；
+# 3. 合并只做**无损归并**：AI 漏掉的候选术语由确定性兜底补回，绝不静默丢点。
+INTEGRATE_PROMPT = """你是大学物理课程的知识点体系整理专家。下面给出从多份课堂资料中
+分别抽取的候选知识点（可能来自同一章的多个文件，也可能跨多个章节）。
+
+请做**概念级整合与去重**，输出一份可供后续题目关联、作答步骤关联和学习分析的统一知识点表。
+
+【硬性要求】
+1. 只按**概念含义**合并：同一概念的不同叫法（如“动量守恒”“动量守恒定律”）必须合并；
+   近义但不完全相同的概念（如“动量守恒”与“动量定理”）不得强行合并。
+2. 每个整合项给出唯一规范名 `term`，并把所有其它叫法放进 `aliases`（去重、去空白）。
+3. `chapter` 写主要章节；跨章复用的概念用 `chapters` 列出全部章节，不能丢来源。
+4. `topic` 保留/归纳资料中的章内主题；无法判断可留空。
+5. `importance`：任一来源为 core 则 core，否则 supporting。
+6. `evidence` 必须是来源证据字符串数组；`source_files` 是来源文件数组；
+   `source_terms` 是本次被合并进来的原始术语；不得凭空编造来源。
+7. 不得丢候选：无法归并的候选必须原样保留为独立项；宁可多一个独立项，也不静默删除。
+8. `logic` 输出去重后的概念关系；端点尽量使用规范名。
+9. 只输出严格 JSON，不要 Markdown 代码围栏、不要解释。
+
+【输出格式】
+{
+  "knowledge": [
+    {"term": "动量守恒", "aliases": ["动量守恒定律"],
+     "chapter": "chap04", "chapters": ["chap04", "chap05"],
+     "topic": "动量定理", "importance": "core",
+     "evidence": ["第5页：系统所受合外力为零时总动量守恒"],
+     "source_files": ["_source/lecture01.pptx"],
+     "source_terms": ["动量守恒", "动量守恒定律"]}
+  ],
+  "logic": [{"from": "牛顿第三定律", "to": "动量守恒", "note": "作用力与反作用力"}],
+  "notes": "整合说明或无法判断之处；没有则留空"
+}"""
+
+
+def _norm_term_key(s: str) -> str:
+    """概念比较键：仅去空白并小写；不做近似匹配。"""
+    return re.sub(r"\s+", "", str(s or "")).strip().lower()
+
+
+def _str_list(raw) -> list[str]:
+    if isinstance(raw, (list, tuple, set)):
+        vals = list(raw)
+    elif raw is None or raw == "":
+        vals = []
+    else:
+        vals = [raw]
+    out: list[str] = []
+    for x in vals:
+        s = str(x or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _evidence_list(raw) -> list[str]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    return _str_list(raw)
+
+
+def _batch_id(files: "list[str]") -> str:
+    key = "\n".join(sorted(_norm_source_rel(x) for x in files if str(x or "").strip()))
+    if not key:
+        key = "all"
+    return "batch-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+def _concept_id(term: str) -> str:
+    key = _norm_term_key(term)
+    return "kp-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+def _ai_path(ws, chap: str) -> Path:
+    return chap_dir(ws, chap) / KNOW_AI
+
+
+def _read_ai_data(ws, chap: str) -> dict:
+    p = _ai_path(ws, chap)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:  # noqa: BLE001
+        raise MaterialsError(f"{p.name} 解析失败：{exc}") from exc
+
+
+def _legacy_batches(data: dict, *, chap: str = "") -> list[dict]:
+    """兼容 D238 之前的单清单格式：把顶层 knowledge 视为一个历史批次。"""
+    batches = data.get("batches")
+    if isinstance(batches, list):
+        return [b for b in batches if isinstance(b, dict)]
+    if not data.get("knowledge"):
+        return []
+    src = data.get("source") if isinstance(data.get("source"), dict) else {}
+    files = _str_list(src.get("selected") or src.get("fileNames") or [])
+    return [{
+        "batchId": "legacy-" + hashlib.sha1(
+            (chap + json.dumps(src, ensure_ascii=False, sort_keys=True)).encode("utf-8")
+        ).hexdigest()[:10],
+        "files": files,
+        "generatedAt": str(data.get("generatedAt") or ""),
+        "provider": str(data.get("provider") or ""),
+        "model": str(data.get("model") or ""),
+        "knowledge": [k for k in (data.get("knowledge") or []) if isinstance(k, dict)],
+        "logic": [x for x in (data.get("logic") or []) if isinstance(x, dict)],
+        "notes": str(data.get("notes") or ""),
+        "source": src,
+    }]
+
+
+def _append_unique(dst: list, values) -> None:
+    for x in values:
+        if x not in dst:
+            dst.append(x)
+
+
+def _merge_raw_item(dst: dict, item: dict, *, batch: dict) -> None:
+    aliases = [_ for _ in _str_list(item.get("aliases"))
+               if _norm_term_key(_) != _norm_term_key(dst.get("term"))]
+    _append_unique(dst.setdefault("aliases", []), aliases)
+    topics = _str_list(item.get("topics"))
+    topic = str(item.get("topic") or "").strip()
+    if topic and topic not in topics:
+        topics.insert(0, topic)
+    _append_unique(dst.setdefault("topics", []), topics)
+    if not dst.get("topic") and topics:
+        dst["topic"] = topics[0]
+    if str(item.get("importance") or "") == "core":
+        dst["importance"] = "core"
+    else:
+        dst.setdefault("importance", str(item.get("importance") or "supporting"))
+    _append_unique(dst.setdefault("source_files", []), _str_list(item.get("source_files")))
+    ev = _evidence_list(item.get("evidence"))
+    existing_ev = _evidence_list(dst.get("evidence"))
+    _append_unique(existing_ev, ev)
+    dst["evidence"] = existing_ev
+    _append_unique(dst.setdefault("source_terms", []), [str(item.get("term") or "")])
+    origin = {"batchId": str(batch.get("batchId") or ""),
+              "files": _str_list(batch.get("files")),
+              "evidence": ev}
+    if item.get("chapter"):
+        origin["chapter"] = str(item["chapter"])
+    origins = dst.setdefault("origins", [])
+    if origin not in origins:
+        origins.append(origin)
+
+
+def _raw_union(batches: list[dict]) -> "tuple[list[dict], list[dict]]":
+    """把多个 AI 建议批次做**确定性**去重（不调模型；同术语直接合一）。
+
+    真正的近义/别名/跨章概念合并由 `integrate_knowledge()` 调模型完成。
+    """
+    by_term: dict[str, dict] = {}
+    logic: list[dict] = []
+    logic_seen: set[tuple[str, str, str]] = set()
+    for b in batches:
+        files = _str_list(b.get("files"))
+        for k in (b.get("knowledge") or []):
+            if not isinstance(k, dict):
+                continue
+            term = str(k.get("term") or "").strip()
+            if not term:
+                continue
+            key = _norm_term_key(term)
+            item = dict(k)
+            item["term"] = term
+            item["source_files"] = _str_list(item.get("source_files")) or files
+            if key not in by_term:
+                item["aliases"] = _str_list(item.get("aliases"))
+                item["topics"] = _str_list(item.get("topics")) or (
+                    [str(item["topic"]).strip()] if str(item.get("topic") or "").strip() else [])
+                item["topic"] = str(item.get("topic") or (item["topics"][0] if item["topics"] else ""))
+                item["evidence"] = _evidence_list(item.get("evidence"))
+                item["source_terms"] = [term]
+                item["origins"] = []
+                by_term[key] = item
+            _merge_raw_item(by_term[key], item, batch=b)
+        for x in (b.get("logic") or []):
+            if not isinstance(x, dict):
+                continue
+            f, t = str(x.get("from") or "").strip(), str(x.get("to") or "").strip()
+            if not f or not t:
+                continue
+            note = str(x.get("note") or "").strip()
+            sig = (_norm_term_key(f), _norm_term_key(t), note)
+            if sig in logic_seen:
+                continue
+            logic_seen.add(sig)
+            logic.append({"from": f, "to": t, "note": note,
+                          **({"chapter": x["chapter"]} if x.get("chapter") else {})})
+    knowledge = list(by_term.values())
+    for k in knowledge:
+        if not k.get("source_files"):
+            k["source_files"] = []
+        # evidence 对外保持字符串（兼容旧 render/UI），原始多证据保留在 origins。
+        evs = _evidence_list(k.get("evidence"))
+        if len(evs) == 1:
+            k["evidence"] = evs[0]
+        elif len(evs) > 1:
+            k["evidence"] = "；".join(evs)
+    return knowledge, logic
+
+
+def _write_ai_batches(ws, chap: str, *, batch: dict, existing: dict) -> dict:
+    batches = _legacy_batches(existing, chap=chap)
+    same = str(batch.get("batchId") or "")
+    replaced = False
+    for i, b in enumerate(batches):
+        if same and str(b.get("batchId") or "") == same:
+            batches[i] = batch
+            replaced = True
+            break
+    if not replaced:
+        batches.append(batch)
+    knowledge, logic = _raw_union(batches)
+    out = {
+        "version": 2,
+        "chap": str(chap),
+        "generatedAt": batch.get("generatedAt") or _ts(),
+        "batches": batches,
+        "knowledge": knowledge,
+        "logic": logic,
+        "source": batch.get("source") or {},
+        "batch_count": len(batches),
+        "raw_term_count": sum(len(b.get("knowledge") or []) for b in batches),
+        "term_count": len(knowledge),
+    }
+    # 新增/更新批次后，旧整合结果已过期；保留供对比但不参与生效。
+    old_int = existing.get("integration") if isinstance(existing.get("integration"), dict) else None
+    if old_int and old_int.get("status") == "done":
+        old_int = {**old_int, "status": "stale",
+                   "staleAt": _ts(),
+                   "staleReason": "有新资料文件生成建议批次，请重新执行 AI 整合"}
+    if old_int:
+        out["integration"] = old_int
+    p = _ai_path(ws, chap)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    out["batchId"] = same
+    out["replacedBatch"] = replaced
+    return out
+
+
 def suggest_knowledge(client, ws, chap: str, *, model: "str | None" = None,
                       max_chars: int = 60000,
                       max_images: int = _VISION_MAX_IMAGES,
-                      files: "list[str] | tuple[str, ...] | None" = None) -> dict:
-    """读抽取文本 → LLM 抽知识点 → 写 `知识点清单.ai.json`（**不**生成生效 .md）。
+                      files: "list[str] | tuple[str, ...] | None" = None,
+                      provider: str = "") -> dict:
+    """读抽取文本 → LLM 抽知识点 → 合并进 `知识点清单.ai.json`（**不**生效）。
 
     D228：`files` 非空时只基于选中文件识别知识点；适合教师逐文件排查/多选。
+    D238：先按文件集合落成 suggestion batch，不同批次累加；同文件集合重跑只替换
+    自己的批次。真正的概念级去重在 `integrate_knowledge()`。
     """
     from ..grading.transcribe import parse_llm_json
     from ..grading.vocab import load_vocab
@@ -1163,27 +1424,620 @@ def suggest_knowledge(client, ws, chap: str, *, model: "str | None" = None,
                           # D138：章内主题（AI 归纳；缺失则空，渲染时归入「其他」）
                           "topic": str(k.get("topic") or "").strip(),
                           "evidence": str(k.get("evidence") or "")})
-    out = {"ok": True, "version": 1, "chap": str(chap), "term_count": len(knowledge),
+    # scope 使用实际参与识别的文件集合：显式选择 > 文字来源 > 本章索引全部文件。
+    scope_files = selected or _str_list(src.get("fileNames")) or sorted(idx_files)
+    generated_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    source_info = {"files": src["files"], "fileNames": src.get("fileNames") or [],
+                   "transcriptFiles": src.get("transcriptFiles") or [],
+                   "chars": src["chars"], "truncated": src["truncated"],
+                   "selected": selected,
+                   # 审计：本次是"纯文本"还是"看图"抽取（教师据此判断可信度）
+                   "mode": "vision" if use_vision else "text",
+                   # 识别依据：transcript=转写文本 / text_layer=原文字层 / vision=直接看图
+                   "basis": ("transcript" if has_transcript else
+                             ("vision" if use_vision else "text_layer")),
+                   "images_used": (len(vision["images"][:vision["max_images"]])
+                                   if use_vision else 0)}
+    batch = {
+        "batchId": _batch_id(scope_files),
+        "files": scope_files,
+        "fileNames": _str_list(src.get("fileNames")),
+        "generatedAt": generated_at,
+        "provider": str(provider or ""),
+        "model": str(model or ""),
+        "knowledge": [{**k, "source_files": _str_list(k.get("source_files")) or scope_files}
+                      for k in knowledge],
+        "logic": [x for x in (data.get("logic") or []) if isinstance(x, dict)],
+        "notes": str(data.get("notes") or ""),
+        "source": source_info,
+    }
+    existing = _read_ai_data(ws, chap)
+    merged = _write_ai_batches(ws, chap, batch=batch, existing=existing)
+    # 返回本次识别结果 + 合并后的池统计（前端可清楚看见"累加而非替换"）。
+    out = {"ok": True, "version": 2, "chap": str(chap),
+           "term_count": len(knowledge),
            "knowledge": knowledge,
-           "logic": [x for x in (data.get("logic") or []) if isinstance(x, dict)],
-           "notes": str(data.get("notes") or ""),
-           "source": {"files": src["files"], "fileNames": src.get("fileNames") or [],
-                      "transcriptFiles": src.get("transcriptFiles") or [],
-                      "chars": src["chars"], "truncated": src["truncated"],
-                      "selected": selected,
-                      # 审计：本次是"纯文本"还是"看图"抽取（教师据此判断可信度）
-                      "mode": "vision" if use_vision else "text",
-                      # 识别依据：transcript=转写文本 / text_layer=原文字层 / vision=直接看图
-                      "basis": ("transcript" if has_transcript else
-                                ("vision" if use_vision else "text_layer")),
-                      "images_used": (len(vision["images"][:vision["max_images"]])
-                                      if use_vision else 0)},
-           "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S")}
-    p = chap_dir(ws, chap) / KNOW_AI
+           "logic": batch["logic"], "notes": batch["notes"],
+           "source": source_info, "generatedAt": generated_at,
+           "batchId": merged.get("batchId"),
+           "replacedBatch": bool(merged.get("replacedBatch")),
+           "batch_count": int(merged.get("batch_count") or 0),
+           "raw_term_count": int(merged.get("raw_term_count") or 0),
+           "merged_term_count": int(merged.get("term_count") or 0),
+           "file": str(_ai_path(ws, chap))}
+    return out
+
+
+# ---------------- D238：AI 概念级整合 ----------------
+def _chapter_candidates(ws, chap: str) -> "tuple[list[dict], dict]":
+    """读某章候选：优先使用已完成的章级整合，否则使用原始批次并确定性去重。"""
+    data = _read_ai_data(ws, chap)
+    batches = _legacy_batches(data, chap=chap)
+    if not batches and not data.get("knowledge"):
+        return [], {"rawTermCount": 0, "candidateTermCount": 0,
+                    "batchCount": 0, "usedIntegration": False}
+    raw, _logic = _raw_union(batches)
+    integration = data.get("integration") if isinstance(data.get("integration"), dict) else {}
+    used_integration = (integration.get("status") == "done"
+                        and isinstance(integration.get("knowledge"), list))
+    items = integration.get("knowledge") if used_integration else raw
+    out: list[dict] = []
+    for k in items or []:
+        if not isinstance(k, dict):
+            continue
+        term = str(k.get("term") or "").strip()
+        if not term:
+            continue
+        item = dict(k)
+        item["term"] = term
+        item["chapter"] = str(item.get("chapter") or chap)
+        chapters = _str_list(item.get("chapters")) or [item["chapter"]]
+        item["chapters"] = chapters
+        item["aliases"] = _str_list(item.get("aliases"))
+        item["source_files"] = _str_list(item.get("source_files"))
+        item["source_terms"] = _str_list(item.get("source_terms")) or [term]
+        item["evidence"] = _evidence_list(item.get("evidence"))
+        out.append(item)
+    return out, {"rawTermCount": len(raw),
+                 "candidateTermCount": len(out),
+                 "batchCount": len(batches),
+                 "usedIntegration": bool(used_integration)}
+
+
+def _course_dir(ws) -> Path:
+    return materials_root(ws) / COURSE
+
+
+def _course_ai_path(ws) -> Path:
+    return _course_dir(ws) / COURSE_KNOW_AI
+
+
+def _course_md_path(ws) -> Path:
+    return _course_dir(ws) / COURSE_KNOW_MD
+
+
+def _course_json_path(ws) -> Path:
+    return _course_dir(ws) / COURSE_KNOW_JSON
+
+
+def _read_course_candidate(ws) -> dict:
+    p = _course_ai_path(ws)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:  # noqa: BLE001
+        raise MaterialsError(f"{p.name} 解析失败：{exc}") from exc
+
+
+def _candidate_lookup(candidates: list[dict]) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    for c in candidates:
+        keys = [_norm_term_key(c.get("term"))]
+        keys += [_norm_term_key(a) for a in _str_list(c.get("aliases"))]
+        for key in dict.fromkeys(k for k in keys if k):
+            out.setdefault(key, []).append(c)
+    return out
+
+
+def _merge_item_meta(dst: dict, item: dict) -> None:
+    """把模型输出项与候选元数据合并（来源、章节、证据、别名）。"""
+    _append_unique(dst.setdefault("aliases", []), _str_list(item.get("aliases")))
+    _append_unique(dst.setdefault("chapters", []), _str_list(item.get("chapters")))
+    if item.get("chapter") and str(item["chapter"]) not in dst["chapters"]:
+        dst["chapters"].append(str(item["chapter"]))
+    _append_unique(dst.setdefault("source_files", []), _str_list(item.get("source_files")))
+    _append_unique(dst.setdefault("source_terms", []), _str_list(item.get("source_terms")))
+    ev = _evidence_list(item.get("evidence"))
+    _append_unique(dst.setdefault("evidence", []), ev)
+    if not dst.get("topic") and str(item.get("topic") or "").strip():
+        dst["topic"] = str(item["topic"]).strip()
+    if str(item.get("importance") or "") == "core":
+        dst["importance"] = "core"
+    else:
+        dst.setdefault("importance", str(item.get("importance") or "supporting"))
+    if item.get("id") and not dst.get("id"):
+        dst["id"] = str(item["id"])
+
+
+def _dedupe_integrated_items(items: list[dict], *, existing_vocab: dict) -> list[dict]:
+    """把模型输出归并成唯一规范名集合，并补齐稳定 id。"""
+    from ..grading.vocab import alias_map, term_index
+    amap = alias_map(existing_vocab)
+    vindex = term_index(existing_vocab)
+    by_term: dict[str, dict] = {}
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        term = str(raw.get("term") or "").strip()
+        if not term:
+            continue
+        aliases = [a for a in _str_list(raw.get("aliases"))
+                   if _norm_term_key(a) != _norm_term_key(term)]
+        # 教师已维护的规范名优先：模型输出若命中词表别名，仍归到既有规范名。
+        canon = term
+        for key in [_norm_term_key(term)] + [_norm_term_key(a) for a in aliases]:
+            if key in amap:
+                canon = amap[key]
+                break
+        if _norm_term_key(canon) != _norm_term_key(term) and term not in aliases:
+            aliases.append(term)
+        aliases = [a for a in aliases if _norm_term_key(a) != _norm_term_key(canon)]
+        key = _norm_term_key(canon)
+        item = {
+            "term": canon,
+            "aliases": aliases,
+            "chapters": _str_list(raw.get("chapters")),
+            "source_files": _str_list(raw.get("source_files")),
+            "source_terms": _str_list(raw.get("source_terms")),
+            "evidence": _evidence_list(raw.get("evidence")),
+            "topic": str(raw.get("topic") or "").strip(),
+            "importance": str(raw.get("importance") or "supporting"),
+        }
+        old = vindex.get(_norm_term_key(canon))
+        if old and old.get("id"):
+            item["id"] = str(old["id"])
+        if key not in by_term:
+            by_term[key] = item
+        else:
+            _merge_item_meta(by_term[key], item)
+    # 冲突别名：一个别名只能属于一个概念（保留先出现者；不静默改术语）。
+    for key, item in by_term.items():
+        item["aliases"] = [a for a in _str_list(item.get("aliases"))
+                           if _norm_term_key(a) != key]
+    claimed: set[str] = set()
+    for item in by_term.values():
+        kept = []
+        for a in item["aliases"]:
+            ak = _norm_term_key(a)
+            if ak and ak not in claimed and ak not in by_term:
+                claimed.add(ak)
+                kept.append(a)
+        item["aliases"] = kept
+    return list(by_term.values())
+
+
+def _normalise_integrated(parsed: dict, candidates: list[dict], *,
+                          existing_vocab: dict) -> "tuple[list[dict], list[dict], str]":
+    """校验模型输出并做**无损兜底**：模型漏掉的候选必须原样补回。"""
+    lookup = _candidate_lookup(candidates)
+    out_items: list[dict] = []
+    for raw in (parsed.get("knowledge") or []):
+        if not isinstance(raw, dict):
+            continue
+        term = str(raw.get("term") or "").strip()
+        if not term:
+            continue
+        aliases = _str_list(raw.get("aliases"))
+        keys = [_norm_term_key(term)] + [_norm_term_key(a) for a in aliases]
+        matched: list[dict] = []
+        for key in dict.fromkeys(k for k in keys if k):
+            for c in lookup.get(key, []):
+                if c not in matched:
+                    matched.append(c)
+        item = {
+            "term": term,
+            "aliases": aliases,
+            "chapter": str(raw.get("chapter") or "").strip(),
+            "chapters": _str_list(raw.get("chapters")),
+            "topic": str(raw.get("topic") or "").strip(),
+            "importance": str(raw.get("importance") or "").strip(),
+            "evidence": _evidence_list(raw.get("evidence")),
+            "source_files": _str_list(raw.get("source_files")),
+            "source_terms": _str_list(raw.get("source_terms")),
+        }
+        # 模型输出不完整时，用命中的原始候选补齐，保证证据/来源不丢。
+        for c in matched:
+            if not item["chapter"]:
+                item["chapter"] = str(c.get("chapter") or "")
+            _append_unique(item["chapters"], _str_list(c.get("chapters")) or
+                           ([str(c["chapter"])] if c.get("chapter") else []))
+            _append_unique(item["source_files"], _str_list(c.get("source_files")))
+            _append_unique(item["source_terms"], _str_list(c.get("source_terms")) or
+                           [str(c.get("term") or "")])
+            _append_unique(item["evidence"], _evidence_list(c.get("evidence")))
+            if not item["topic"] and c.get("topic"):
+                item["topic"] = str(c["topic"])
+            if str(c.get("importance") or "") == "core":
+                item["importance"] = "core"
+        if not item["chapters"] and item["chapter"]:
+            item["chapters"] = [item["chapter"]]
+        if not item["source_terms"]:
+            item["source_terms"] = [term]
+        out_items.append(item)
+    out_items = _dedupe_integrated_items(out_items, existing_vocab=existing_vocab)
+
+    # 无损兜底：任何原始候选若未被任一条目的规范名/别名覆盖，就单列保留。
+    represented: set[str] = set()
+    for item in out_items:
+        represented.add(_norm_term_key(item["term"]))
+        represented.update(_norm_term_key(a) for a in item["aliases"])
+    for c in candidates:
+        keys = [_norm_term_key(c.get("term"))]
+        keys += [_norm_term_key(a) for a in _str_list(c.get("aliases"))]
+        if any(k and k in represented for k in keys):
+            continue
+        fallback = {
+            "term": str(c.get("term") or "").strip(),
+            "aliases": _str_list(c.get("aliases")),
+            "chapter": str(c.get("chapter") or ""),
+            "chapters": _str_list(c.get("chapters")) or
+                        ([str(c.get("chapter"))] if c.get("chapter") else []),
+            "topic": str(c.get("topic") or ""),
+            "importance": str(c.get("importance") or "supporting"),
+            "evidence": _evidence_list(c.get("evidence")),
+            "source_files": _str_list(c.get("source_files")),
+            "source_terms": _str_list(c.get("source_terms")) or [str(c.get("term") or "")],
+        }
+        if not fallback["term"]:
+            continue
+        out_items.append(fallback)
+        represented.add(_norm_term_key(fallback["term"]))
+        represented.update(_norm_term_key(a) for a in fallback["aliases"])
+    out_items = _dedupe_integrated_items(out_items, existing_vocab=existing_vocab)
+
+    # 补齐稳定 id，并再次保证别名不冲突。
+    for item in out_items:
+        if not item.get("id"):
+            item["id"] = _concept_id(item["term"])
+        item["aliases"] = [a for a in _str_list(item.get("aliases"))
+                           if _norm_term_key(a) != _norm_term_key(item["term"])]
+        item["evidence"] = _evidence_list(item.get("evidence"))
+        item["source_files"] = _str_list(item.get("source_files"))
+        item["source_terms"] = _str_list(item.get("source_terms")) or [item["term"]]
+        item["chapters"] = _str_list(item.get("chapters"))
+        item["merged_count"] = len(item["source_terms"])
+
+    # 逻辑关系端点尽量归一到整合后的规范名。
+    canonical_by_key: dict[str, str] = {}
+    for item in out_items:
+        canonical_by_key[_norm_term_key(item["term"])] = item["term"]
+        for a in item["aliases"]:
+            canonical_by_key.setdefault(_norm_term_key(a), item["term"])
+    logic: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for x in (parsed.get("logic") or []):
+        if not isinstance(x, dict):
+            continue
+        f = str(x.get("from") or "").strip()
+        t = str(x.get("to") or "").strip()
+        if not f or not t:
+            continue
+        f = canonical_by_key.get(_norm_term_key(f), f)
+        t = canonical_by_key.get(_norm_term_key(t), t)
+        note = str(x.get("note") or "").strip()
+        sig = (_norm_term_key(f), _norm_term_key(t), note)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        logic.append({"from": f, "to": t, "note": note})
+    return out_items, logic, str(parsed.get("notes") or "")
+
+
+def _chunk_candidates(candidates: list[dict], *, max_chars: int = 40000,
+                      max_items: int = 250) -> list[list[dict]]:
+    chunks: list[list[dict]] = []
+    cur: list[dict] = []
+    for c in candidates:
+        trial = cur + [c]
+        size = len(json.dumps(trial, ensure_ascii=False))
+        if cur and (size > max_chars or len(trial) > max_items):
+            chunks.append(cur)
+            cur = [c]
+        else:
+            cur = trial
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def build_integration_prompt(candidates: list[dict], *, scope: str, chap: str = "",
+                             vocab_terms: "list[str] | None" = None) -> str:
+    payload = [{k: c.get(k) for k in
+                ("term", "aliases", "chapter", "chapters", "topic", "importance",
+                 "evidence", "source_files", "source_terms") if c.get(k) not in (None, [], "")}
+               for c in candidates]
+    parts = [INTEGRATE_PROMPT,
+             f"【整合范围】{'整个课程（跨章节）' if scope == 'course' else f'章节 {chap}'}",
+             f"【候选知识点 JSON】\n{json.dumps(payload, ensure_ascii=False, indent=1)}"]
+    if vocab_terms:
+        parts.append("【教师已维护的规范术语（优先沿用，不要另造同义名）】\n"
+                     + "、".join(vocab_terms[:200]))
+    return "\n\n".join(parts)
+
+
+def _call_integrate_once(client, candidates: list[dict], *, scope: str, chap: str,
+                         vocab_terms: list[str], model: "str | None") -> dict:
+    from ..grading.transcribe import parse_llm_json
+    prompt = build_integration_prompt(candidates, scope=scope, chap=chap,
+                                      vocab_terms=vocab_terms)
+    raw = client.chat(
+        system_prompt="这是大学物理课程知识点体系整理，内容完全学术。只输出严格 JSON。",
+        user_text=prompt, model=model, temperature=0.1,
+        response_format={"type": "json_object"}, max_tokens=8192, step="materials")
+    data = parse_llm_json(raw)
+    if not isinstance(data, dict):
+        raise MaterialsError("AI 整合返回的不是 JSON 对象")
+    return data
+
+
+def _integrate_candidates(client, candidates: list[dict], *, scope: str, chap: str,
+                          vocab_terms: list[str], model: "str | None",
+                          max_chars: int = 40000) -> dict:
+    """候选过多时分块整合，再合并分块结果；避免静默截断。"""
+    chunks = _chunk_candidates(candidates, max_chars=max_chars)
+    if len(chunks) == 1:
+        return _call_integrate_once(client, candidates, scope=scope, chap=chap,
+                                    vocab_terms=vocab_terms, model=model)
+    merged: dict = {"knowledge": [], "logic": [], "notes": ""}
+    for ch in chunks:
+        part = _call_integrate_once(client, ch, scope=scope, chap=chap,
+                                    vocab_terms=vocab_terms, model=model)
+        merged["knowledge"].extend([x for x in (part.get("knowledge") or [])
+                                    if isinstance(x, dict)])
+        merged["logic"].extend([x for x in (part.get("logic") or [])
+                                if isinstance(x, dict)])
+        if part.get("notes"):
+            merged["notes"] = (merged["notes"] + "；" + str(part["notes"])).strip("；")
+    # 分块结果可能仍有跨块重复：再让模型做一次最终归并（若合并结果仍过大，最多 3 轮）。
+    for _ in range(3):
+        merged_candidates = [x for x in (merged.get("knowledge") or [])
+                             if isinstance(x, dict)]
+        if len(merged_candidates) <= 1:
+            break
+        if len(json.dumps(merged_candidates, ensure_ascii=False)) <= max_chars:
+            final = _call_integrate_once(client, merged_candidates, scope=scope,
+                                         chap=chap, vocab_terms=vocab_terms,
+                                         model=model)
+            return {"knowledge": final.get("knowledge") or [],
+                    "logic": final.get("logic") or [],
+                    "notes": final.get("notes") or merged.get("notes") or ""}
+        subchunks = _chunk_candidates(merged_candidates, max_chars=max_chars)
+        nxt: dict = {"knowledge": [], "logic": [], "notes": merged.get("notes") or ""}
+        for ch in subchunks:
+            part = _call_integrate_once(client, ch, scope=scope, chap=chap,
+                                        vocab_terms=vocab_terms, model=model)
+            nxt["knowledge"].extend([x for x in (part.get("knowledge") or [])
+                                     if isinstance(x, dict)])
+            nxt["logic"].extend([x for x in (part.get("logic") or [])
+                                 if isinstance(x, dict)])
+        merged = nxt
+    return merged
+
+
+def integrate_knowledge(client, ws, *, scope: str = "chapter", chap: str = "",
+                        model: "str | None" = None, provider: str = "",
+                        max_chars: int = 40000) -> dict:
+    """D238：AI 概念级整合（章级 / 课程级），写候选文件，**不自动生效**。"""
+    from ..grading.vocab import load_vocab
+    scope = "course" if str(scope or "").lower() == "course" else "chapter"
+    if scope == "chapter" and not str(chap or "").strip():
+        raise MaterialsError("章级整合缺少 chap")
+    vocab = load_vocab(ws)
+    vocab_terms = [str(t.get("term")) for t in (vocab.get("terms") or [])
+                   if isinstance(t, dict) and t.get("term")]
+    generated_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    if scope == "chapter":
+        chap = str(chap).strip()
+        candidates, stats = _chapter_candidates(ws, chap)
+        if not candidates:
+            raise MaterialsError(
+                f"章节 {chap} 还没有可整合的 AI 建议；请先对资料文件执行「AI 建议知识点」。")
+        parsed = _integrate_candidates(client, candidates, scope="chapter", chap=chap,
+                                       vocab_terms=vocab_terms, model=model,
+                                       max_chars=max_chars)
+        knowledge, logic, notes = _normalise_integrated(parsed, candidates,
+                                                        existing_vocab=vocab)
+        data = _read_ai_data(ws, chap)
+        integration = {
+            "status": "done", "generatedAt": generated_at,
+            "provider": str(provider or ""), "model": str(model or ""),
+            "scope": "chapter", "chap": chap,
+            "source_batch_count": int(stats.get("batchCount") or 0),
+            "raw_term_count": int(stats.get("rawTermCount") or 0),
+            "candidate_term_count": len(candidates),
+            "term_count": len(knowledge),
+            "used_previous_integration": bool(stats.get("usedIntegration")),
+            "knowledge": knowledge, "logic": logic, "notes": notes,
+        }
+        data["version"] = 2
+        data["chap"] = chap
+        data["integration"] = integration
+        data["integrationAt"] = generated_at
+        p = _ai_path(ws, chap)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        return {"ok": True, "scope": "chapter", "chap": chap,
+                "term_count": len(knowledge), "raw_term_count": stats.get("rawTermCount", 0),
+                "candidate_term_count": len(candidates),
+                "batch_count": stats.get("batchCount", 0),
+                "knowledge": knowledge, "logic": logic, "notes": notes,
+                "provider": str(provider or ""), "model": str(model or ""),
+                "file": str(p)}
+
+    # 课程级：跨所有有建议的章节收集候选。
+    chapters: list[str] = []
+    candidates: list[dict] = []
+    stats_by_chap: dict[str, dict] = {}
+    for c in list_chaps(ws):
+        items, st = _chapter_candidates(ws, c)
+        if not items:
+            continue
+        chapters.append(c)
+        stats_by_chap[c] = st
+        for item in items:
+            x = dict(item)
+            x["chapter"] = c
+            x["chapters"] = _str_list(x.get("chapters")) or [c]
+            candidates.append(x)
+    if not candidates:
+        raise MaterialsError("还没有任何章节的 AI 知识点建议；请先上传资料并执行「AI 建议知识点」。")
+    parsed = _integrate_candidates(client, candidates, scope="course", chap="",
+                                   vocab_terms=vocab_terms, model=model,
+                                   max_chars=max_chars)
+    knowledge, logic, notes = _normalise_integrated(parsed, candidates,
+                                                    existing_vocab=vocab)
+    out = {
+        "ok": True, "version": 1, "scope": "course", "chap": "course",
+        "generatedAt": generated_at, "provider": str(provider or ""),
+        "model": str(model or ""),
+        "chapters": chapters,
+        "stats_by_chap": stats_by_chap,
+        "candidate_term_count": len(candidates),
+        "raw_term_count": sum(int(st.get("rawTermCount") or 0)
+                              for st in stats_by_chap.values()),
+        "term_count": len(knowledge),
+        "knowledge": knowledge, "logic": logic, "notes": notes,
+        "integration": {
+            "status": "done", "generatedAt": generated_at,
+            "scope": "course", "chapters": chapters,
+            "candidate_term_count": len(candidates),
+            "term_count": len(knowledge),
+        },
+    }
+    p = _course_ai_path(ws)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     out["file"] = str(p)
     return out
+
+
+def _course_evidence_text(ev) -> str:
+    return "；".join(_evidence_list(ev))
+
+
+def render_course_knowledge_md(data: dict) -> str:
+    ks = [k for k in (data.get("knowledge") or []) if isinstance(k, dict)]
+    lines = ["# 课程知识点集合", "",
+             "> 由多份课堂资料的 AI 建议经概念级整合、教师确认生成。",
+             "> 本文件是课程级知识点主表，可被题目/作答步骤关联与学习分析引用。", ""]
+    # 章 → 主题 → 术语（跨章概念在每个出现的章下都可展示，以 chapters 为准）
+    by_chap: dict[str, list[dict]] = {}
+    for k in ks:
+        chapters = _str_list(k.get("chapters")) or [str(k.get("chapter") or "未归章")]
+        for c in chapters:
+            by_chap.setdefault(c or "未归章", []).append(k)
+    if not by_chap:
+        by_chap["未归章"] = []
+    for chap in sorted(by_chap, key=lambda x: (x == "未归章", x)):
+        items = by_chap[chap]
+        lines += [f"## {chap}", ""]
+        by_topic: dict[str, list[dict]] = {}
+        for k in items:
+            by_topic.setdefault(str(k.get("topic") or _TOPIC_OTHER), []).append(k)
+        topics = [t for t in by_topic if t != _TOPIC_OTHER] + (
+            [_TOPIC_OTHER] if _TOPIC_OTHER in by_topic else [])
+        for topic in topics:
+            lines.append(f"### {topic}")
+            for k in by_topic[topic]:
+                al = _str_list(k.get("aliases"))
+                al_s = f"（别名：{'、'.join(al)}）" if al else ""
+                ev = _course_evidence_text(k.get("evidence"))
+                ev_s = f" —— _{ev}_" if ev else ""
+                lines.append(f"- **{k.get('term')}**{al_s}{ev_s}")
+            lines.append("")
+    logic = [x for x in (data.get("logic") or []) if isinstance(x, dict)]
+    if logic:
+        lines += ["## 逻辑关系", ""]
+        for x in logic:
+            note = f"（{x.get('note')}）" if x.get("note") else ""
+            lines.append(f"- {x.get('from')} → {x.get('to')}{note}")
+        lines.append("")
+    if data.get("notes"):
+        lines += ["## 整合备注", "", str(data["notes"]), ""]
+    lines += ["---", f"*共 {len(ks)} 个概念 · 生成于 {data.get('generatedAt') or ''}*"]
+    return "\n".join(lines).strip() + "\n"
+
+
+def course_knowledge_summary(ws, *, include_preview: bool = True) -> dict:
+    cand = _read_course_candidate(ws)
+    confirmed = _course_md_path(ws).is_file()
+    data = cand if cand else {}
+    out = {
+        "ok": True,
+        "hasCandidate": bool(cand),
+        "hasConfirmed": confirmed,
+        "termCount": int(data.get("term_count") or len(data.get("knowledge") or [])),
+        "rawTermCount": int(data.get("raw_term_count") or 0),
+        "candidateTermCount": int(data.get("candidate_term_count") or 0),
+        "chapters": _str_list(data.get("chapters")),
+        "generatedAt": str(data.get("generatedAt") or ""),
+        "provider": str(data.get("provider") or ""),
+        "model": str(data.get("model") or ""),
+        "confirmedAt": "",
+    }
+    try:
+        if _course_json_path(ws).is_file():
+            frozen = json.loads(_course_json_path(ws).read_text(encoding="utf-8"))
+            if isinstance(frozen, dict):
+                out["confirmedAt"] = str(frozen.get("confirmedAt") or "")
+    except Exception:  # noqa: BLE001
+        pass
+    if include_preview and cand:
+        out["preview"] = render_course_knowledge_md(cand)
+        out["knowledge"] = data.get("knowledge") or []
+        out["logic"] = data.get("logic") or []
+    return out
+
+
+def confirm_course_knowledge(ws, *, force: bool = False,
+                             confirmed_by: str = "teacher") -> dict:
+    """教师确认课程知识点集合 → 冻结 md/json + 同步受控词表。"""
+    from ..grading import vocab as V
+    cand = _read_course_candidate(ws)
+    if not cand:
+        raise MaterialsError("还没有待确认的课程级 AI 整合结果；请先执行「AI 整合全课程知识点」。")
+    md = _course_md_path(ws)
+    if md.is_file() and not force:
+        return {"ok": False, "error": f"{COURSE_KNOW_MD} 已存在（AI 不覆盖教师已确认集合）",
+                "hint": "确需覆盖请显式勾选覆盖", "file": str(md)}
+    knowledge = [k for k in (cand.get("knowledge") or []) if isinstance(k, dict)]
+    if not knowledge:
+        raise MaterialsError("课程级 AI 整合结果为空，拒绝生成空集合")
+    replaced_existing = md.is_file()
+    md.parent.mkdir(parents=True, exist_ok=True)
+    md.write_text(render_course_knowledge_md(cand), encoding="utf-8")
+    frozen = {**cand, "confirmedAt": _ts(), "confirmed_by": confirmed_by}
+    _course_json_path(ws).write_text(
+        json.dumps(frozen, ensure_ascii=False, indent=1), encoding="utf-8")
+    sync = V.merge_course_terms(ws, knowledge, source="materials-ai")
+    rec = {"action": "course_confirm", "terms": [str(k.get("term")) for k in knowledge],
+           "replaced_existing": replaced_existing, "confirmed_by": confirmed_by,
+           "vocab": {k: sync.get(k) for k in ("added", "updated", "conflicts")}, "ts": _ts()}
+    try:
+        with (_course_dir(ws) / COURSE_KNOW_JOURNAL).open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "file": str(md), "json": str(_course_json_path(ws)),
+            "terms": len(knowledge), "vocab": sync, "confirmedAt": frozen["confirmedAt"]}
+
+
+def read_course_knowledge_md(ws) -> str:
+    p = _course_md_path(ws)
+    return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+
 
 
 # ---------------- T21b：教师确认 → 生效清单 ----------------
@@ -1216,22 +2070,26 @@ def render_knowledge_md(data: dict) -> str:
     def _render(items: list[dict], *, bold: bool) -> list[str]:
         out: list[str] = []
         has_topic = any(str(k.get("topic") or "").strip() for k in items)
+
+        def _one(k: dict) -> str:
+            # D238：整合后的 evidence 可能是数组；旧文件是字符串，两者都兼容。
+            ev_text = "；".join(_evidence_list(k.get("evidence")))
+            ev = f" —— _{ev_text}_" if ev_text else ""
+            aliases = _str_list(k.get("aliases"))
+            al = f"（别名：{'、'.join(aliases)}）" if aliases else ""
+            term = f"**{k.get('term')}**" if bold else str(k.get("term"))
+            return f"- {term}{al}{ev}"
+
         if not has_topic:
             # 完全没有主题信息：保持旧格式（无 ### 小节），旧文件/旧数据不受影响
             for k in items:
-                ev = f" —— _{k['evidence']}_" if k.get("evidence") else ""
-                al = f"（别名：{'、'.join(k['aliases'])}）" if k.get("aliases") else ""
-                term = f"**{k.get('term')}**" if bold else str(k.get("term"))
-                out.append(f"- {term}{al}{ev}")
+                out.append(_one(k))
             out.append("")
             return out
         for topic, group in _group(items):
             out.append(f"### {topic}")
             for k in group:
-                ev = f" —— _{k['evidence']}_" if k.get("evidence") else ""
-                al = f"（别名：{'、'.join(k['aliases'])}）" if k.get("aliases") else ""
-                term = f"**{k.get('term')}**" if bold else str(k.get("term"))
-                out.append(f"- {term}{al}{ev}")
+                out.append(_one(k))
             out.append("")
         return out
 
@@ -1265,11 +2123,22 @@ def confirm_knowledge(ws, chap: str, *, force: bool = False) -> dict:
                 "hint": "确需覆盖请加 --force（旧版会记入 journal）", "file": str(md)}
     data = json.loads(ai.read_text(encoding="utf-8"))
     old = md.read_text(encoding="utf-8") if md.is_file() else ""
-    md.write_text(render_knowledge_md(data), encoding="utf-8")
+    integration = data.get("integration") if isinstance(data.get("integration"), dict) else {}
+    use_integrated = (integration.get("status") == "done"
+                      and isinstance(integration.get("knowledge"), list))
+    payload = ({**data, "knowledge": integration.get("knowledge") or [],
+                "logic": integration.get("logic") or data.get("logic") or [],
+                "notes": integration.get("notes") or data.get("notes") or "",
+                "generatedAt": integration.get("generatedAt") or data.get("generatedAt")}
+               if use_integrated else data)
+    md.write_text(render_knowledge_md(payload), encoding="utf-8")
     _journal(d, {"action": "confirm", "chap": str(chap),
-                 "terms": [k.get("term") for k in (data.get("knowledge") or [])],
+                 "terms": [k.get("term") for k in (payload.get("knowledge") or [])],
+                 "used_integration": bool(use_integrated),
                  "replaced_existing": bool(old), "ts": _ts()})
-    return {"ok": True, "file": str(md), "terms": len(data.get("knowledge") or [])}
+    return {"ok": True, "file": str(md), "terms": len(payload.get("knowledge") or []),
+            "used_integration": bool(use_integrated),
+            "integration_ready": bool(integration.get("status") == "done")}
 
 
 def _journal(d: Path, rec: dict) -> None:

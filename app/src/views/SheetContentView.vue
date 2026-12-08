@@ -308,18 +308,17 @@ async function downloadBatchZip() {
         <p class="hint" v-else>尚未选题：选完题（或绑定显式 target_tag）后这里显示引擎绑定的 tag。</p>
       </div>
 
-      <div class="card" style="width:100%; min-width:0">
-        <h2>变体编排（D23 · 整班分层作业纸，docs/05-D23 / 12-B3.5）</h2>
+      <details class="card" id="variant-orchestration" style="width:100%; min-width:0">
+        <summary style="cursor:pointer; font-weight:600; font-size:15px">
+          高级：变体编排与 batch 交付（D23）
+          <span class="hint" style="font-weight:400; margin-left:8px">
+            {{ padRows.length }} 张作业纸<template v-if="missingTags.length"> · ⚠ 缺 {{ missingTags.length }} 个 tag</template><template v-if="dupTags.length"> · ⚠ {{ dupTags.length }} 个 tag 冲突</template>
+          </span>
+        </summary>
+        <div style="margin-top:10px">
         <p class="hint">
-          每份包绑定一个目标 tag，整班分层生成时引擎按学生 tag 选用对应包；
-          作业纸清单（模板级预览）已合卡到本页版式段（docs/13 D43-4，全页唯一一份）。
-          <b>整班分层预览在「班级与标签」页</b>（docs/13 D43-6 域分层：此处不再重复入口）。
-        </p>
-        <p class="hint">
-          每个学生按其 tag 领到<b>不同的作业纸</b>变体（同 tag 内题目顺序引擎可轮换防抄袭）。
-          下方清单即上方作业纸清单；"绑定到 tag" 与包的 <code>target_tag</code> 双向同步
-          （引擎 <code>assist sheet batch</code> 按 tag 自动选用对应包）。
-          名单/tag 切分在「班级与标签」页完成。
+          这里的表和 <code>target_tag</code> 同步，用来检查整班分层映射是否完整；整班预览/打印仍在「班级与标签」页。
+          「一键生成 batch 交付包」用于离线执行 <code>assist sheet batch</code> 出 PDF。
         </p>
         <p class="hint" v-if="Object.keys(roster.tagCounts).length">
           名单 tag 分布（roster.tagCounts，来自「班级与标签」）：<template v-for="(c, t, i) in roster.tagCounts" :key="t"><code>{{ STUDENT_TAG_LABELS[t] ?? t }}</code>×{{ c }}<template v-if="i < Object.keys(roster.tagCounts).length - 1">；</template></template>
@@ -361,11 +360,15 @@ async function downloadBatchZip() {
         </p>
         <p class="hint">README 内含整条命令示例（教师本机执行即出整班分层作业纸）：</p>
         <pre class="hint" style="white-space:pre-wrap; font-size:11px; background:var(--c-bg,#f7f7f9); padding:8px; border-radius:6px"><code>{{ batchCmdPreview }}</code></pre>
-        <p class="hint">
-          zip 目录结构对齐 docs/04 §1（<code>classes/&lt;班级&gt;/roster/roster.xlsx</code>、<code>tasks/&lt;id&gt;.taskpad.json</code>、
-          <code>batch.json</code> 仅元数据）。不依赖引擎在线/LLM/学习通；FSA 降级照 D11（浏览器下载，教师手动解压）。
-        </p>
-      </div>
+        <details class="hint" style="margin-top:6px">
+          <summary style="cursor:pointer">zip 目录结构与离线说明</summary>
+          <p>
+            对齐 docs/04 §1：<code>classes/&lt;班级&gt;/roster/roster.xlsx</code>、<code>tasks/&lt;id&gt;.taskpad.json</code>、
+            <code>batch.json</code> 仅元数据。不依赖引擎在线/LLM/学习通；FSA 降级照 D11（浏览器下载，教师手动解压）。
+          </p>
+        </details>
+        </div>
+      </details>
     </div>
 
   </section>

@@ -37,26 +37,32 @@ const packStore = usePackStore()
 /* D89-N1：作业包（最上层：一次分层作业的全部作业纸集合） */
 const newPackId = ref('')
 const packMsg = ref('')
-function createPack() {
+async function createPack() {
   const id = newPackId.value.trim()
   if (!id) { packMsg.value = '请填作业包名称/id'; return }
   packStore.newPack(id)
   newPackId.value = ''
-  packStore.mutate({ action: 'save', id, pack: { id, name: id, pads: [] } })
-  packMsg.value = `已新建作业包「${id}」`
+  const r = await packStore.mutate({ action: 'save', id, pack: { id, name: id, pads: [] } })
+  packMsg.value = r.offline
+    ? `⚠ 作业包「${id}」仅保存在本浏览器：引擎未连接，尚未写盘。启动 start.bat 后请重新点「保存作业包」。`
+    : `已新建作业包「${id}」`
 }
 async function saveCurrentPack() {
   const cur = packStore.current
   if (!cur) { packMsg.value = '请先新建/选择作业包'; return }
   const r = await packStore.mutate({ action: 'save', id: cur.id, pack: cur })
-  packMsg.value = r.ok ? `已保存作业包「${cur.id}」（${(cur.pads ?? []).length} 张作业纸）`
-    : `保存失败：${r.error ?? '引擎离线（已存本地）'}`
+  packMsg.value = r.offline
+    ? `⚠ 作业包「${cur.id}」仅保存在本浏览器：${r.error || '引擎未连接'}`
+    : (r.ok ? `已保存作业包「${cur.id}」（${(cur.pads ?? []).length} 张作业纸）`
+        : `保存失败：${r.error ?? '未知错误'}`)
 }
-function deletePack() {
+async function deletePack() {
   const cur = packStore.current
   if (!cur) { packMsg.value = '请先选择作业包'; return }
-  packStore.mutate({ action: 'delete', id: cur.id })
-  packMsg.value = `已删除作业包「${cur.id}」`
+  const r = await packStore.mutate({ action: 'delete', id: cur.id })
+  packMsg.value = r.offline
+    ? `⚠ 作业包「${cur.id}」已从本浏览器删除，但引擎未连接，尚未删除磁盘副本；启动后请再点一次删除。`
+    : `已删除作业包「${cur.id}」`
 }
 onMounted(() => { packStore.refresh() })
 
@@ -126,6 +132,12 @@ onMounted(() => { /* 通知中心占位（各段经 notify 上抛 pageStatus） 
         <button class="btn small primary" :disabled="!packStore.current" @click="saveCurrentPack">💾 保存作业包</button>
         <button class="btn small" :disabled="!packStore.current" @click="deletePack">删除作业包</button>
         <span class="hint" style="margin:0" v-if="!packStore.online">（引擎离线：作业包仅存本浏览器）</span>
+      </p>
+      <p class="hint" style="margin:0;color:#b45309"
+         v-if="packStore.pendingSync || pad.pendingSync">
+        ⚠ 本机有未同步改动：作业包 {{ packStore.pendingCount }} 个、作业纸 {{ pad.pendingCount }} 份。
+        请启动/连接引擎后重新保存对应项目确认写盘；在此之前不要清浏览器缓存。
+        （也可在「导入/导出」页导出离线项目包做完整备份。）
       </p>
       <p class="hint" style="margin:0" v-if="packMsg">{{ packMsg }}</p>
       <p class="hint" style="margin:0" v-if="packStore.current">

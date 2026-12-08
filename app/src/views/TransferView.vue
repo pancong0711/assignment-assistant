@@ -6,6 +6,7 @@ import { useTaskpadStore } from '../stores/taskpad'
 import {
   buildWorkspaceZip, readWorkspaceZip, type ZipEntry,
 } from '../lib/workspaceZip'
+import { PWA_DATA_PATH, collectPwaBrowserData, restorePwaBrowserData } from '../lib/offlineBundle'
 import {
   detectCapabilities, pickDirectory, writeFileInDir,
   ensurePermission, pickReadFile, downloadBlob, fsWriteHint,
@@ -36,19 +37,28 @@ async function exportZip() {
       + '浏览器端仅能打包在页面上传的图片；连接本地目录后建议直接在文件系统内同步。\n'
       + '（assignment-assistant 导出白名单见 docs/05-D14）\n',
     )
+    const pwa = collectPwaBrowserData()
     const blob = await buildWorkspaceZip({
       kbXlsx: bin,
       taskpads,
       figFiles: [{ path: 'README.txt', data: figReadme }],
+      extraFiles: [{ path: PWA_DATA_PATH, data: JSON.stringify(pwa, null, 1) }],
       meta: {
         workspace: kb.fsDirName || '（未连接本地目录，导出的是浏览器内存数据）',
         kb_kinds: Object.keys(bin),
+        offline_bundle: {
+          path: PWA_DATA_PATH,
+          stores: Object.keys(pwa.data),
+          note: '含名单/作业包/作业纸/水印素材等浏览器数据；token/apiKey 已剔除',
+        },
         excludes: ['.runtime/', 'kb/.history/', 'settings.local.json'],
       },
     })
-    const name = `assignment-assistant-export-${new Date().toISOString().slice(0, 10)}.zip`
+    const name = `assignment-assistant-project-${new Date().toISOString().slice(0, 10)}.zip`
     downloadBlob(blob, name)
-    status.value = `已导出 ${name}：题库 xlsx ×${Object.keys(bin).length} + 作业纸 ×${taskpads.length} + fig/README。zip 永不包含 .runtime/（docs/05-D14）。`
+    status.value = `已导出离线项目包 ${name}：题库 xlsx ×${Object.keys(bin).length} + 作业纸 ×${taskpads.length}`
+      + ` + 浏览器数据 ${Object.keys(pwa.data).length} 项（名单/作业包/水印等，密钥已剔除）。`
+      + 'zip 永不包含 .runtime/（docs/05-D14）。'
   } finally {
     busy.value = false
   }
@@ -68,6 +78,7 @@ async function importZip() {
     let books = 0
     let pads = 0
     let skipped = 0
+    const pwaEntry = entries.find((e) => e.path === PWA_DATA_PATH)
     // 1) 内存恢复：题库 xlsx → kb store；作业纸 → 作业纸清单
     for (const e of entries) {
       if (e.path.startsWith('kb/') && e.path.endsWith('.xlsx')) {
@@ -90,12 +101,33 @@ async function importZip() {
     }
     localStorage.setItem(PAD_LS_KEY, JSON.stringify(pad.saved))
     kb.persist()
-    // 2) 目录写回（Chrome/Edge 可选；降级则止步于内存）
+    // 2) 离线项目包：最后恢复浏览器 store，保证覆盖导入过程中写入的内存快照；
+    //    刷新页面后由各 Pinia store 从 localStorage 重建。
+    let restored: string[] = []
+    let pwaSkipped: string[] = []
+    if (pwaEntry) {
+      try {
+        const raw = JSON.parse(new TextDecoder().decode(pwaEntry.data))
+        const rr = restorePwaBrowserData(raw)
+        restored = rr.restored
+        pwaSkipped = rr.skipped
+      } catch (e) {
+        status.value = `离线浏览器数据解析失败：${(e as Error).message}`
+        return
+      }
+    }
+    // 3) 目录写回（Chrome/Edge 可选；降级则止步于内存）
     if (caps.directoryPicker) {
       const dir = getKbDirHandle() ?? (await pickDirectory())
       if (!dir) {
-        status.value = `已恢复到浏览器内存：题库 ×${books}、作业纸 ×${pads}；跳过目录写回（未选择目录）。忽略条目 ×${skipped}。`
-        return
+        status.value = `已恢复到浏览器内存：题库 ×${books}、作业纸 ×${pads}`
+        + `；浏览器数据 ×${restored.length}${pwaSkipped.length ? `（跳过 ${pwaSkipped.join('、')}）` : ''}`
+        + `；跳过目录写回（未选择目录）。忽略条目 ×${skipped}。`
+        + (restored.length ? ' 请刷新页面后使用恢复的数据。' : '')
+      if (restored.length && window.confirm('离线项目包已恢复到浏览器。现在刷新页面加载恢复的数据？')) {
+        window.location.reload()
+      }
+      return
       }
       if (!(await ensurePermission(dir, 'readwrite'))) {
         status.value = '目录写入权限未授予；数据仍在浏览器内存中可用。'
@@ -109,9 +141,18 @@ async function importZip() {
         // 白名单路径直接落盘（.runtime/.history 已在上游过滤）
         await writeFileInDir(dir, e.path, e.data.slice().buffer as ArrayBuffer)
       }
-      status.value = `已写回 ${dir.name}/（kb/、tasks/、kb/fig/）：题库 xlsx ×${books}、作业纸 ×${pads}；忽略条目 ×${skipped}。.runtime/ 永不写入。`
+      status.value = `已写回 ${dir.name}/（kb/、tasks/、kb/fig/、pwa/）：题库 xlsx ×${books}、作业纸 ×${pads}`
+        + `；浏览器数据 ×${restored.length}；忽略条目 ×${skipped}。.runtime/ 永不写入。`
+      if (restored.length && window.confirm('离线项目包已恢复到浏览器。现在刷新页面加载恢复的数据？')) {
+        window.location.reload()
+      }
     } else {
-      status.value = `已恢复到浏览器内存（降级模式）：题库 ×${books}、作业纸 ×${pads}；忽略条目 ×${skipped}。${caps.browserHint}${caps.insecure ? writeHint : ''}`
+      status.value = `已恢复到浏览器内存（降级模式）：题库 ×${books}、作业纸 ×${pads}`
+        + `；浏览器数据 ×${restored.length}${pwaSkipped.length ? `（跳过 ${pwaSkipped.join('、')}）` : ''}`
+        + `；忽略条目 ×${skipped}。${caps.browserHint}${caps.insecure ? writeHint : ''}`
+      if (restored.length && window.confirm('离线项目包已恢复到浏览器。现在刷新页面加载恢复的数据？')) {
+        window.location.reload()
+      }
     }
   } catch (e) {
     status.value = `zip 导入失败：${(e as Error).message}`
@@ -131,15 +172,16 @@ async function connectDir() {
 <template>
   <section>
     <div class="card">
-      <h2>导入 / 导出 zip <small style="font-weight:400;color:var(--c-muted)">白名单：kb 题库 xlsx + fig 题图 + 作业纸 JSON；.runtime/ 永不打包（docs/05-D14）</small></h2>
+      <h2>导入 / 导出离线项目包 <small style="font-weight:400;color:var(--c-muted)">白名单：题库 + 题图 + 作业纸 + 浏览器项目数据；.runtime/ 永不打包（docs/05-D14）</small></h2>
       <p class="hint">
         包结构：<code>kb/&lt;kind&gt;.xlsx</code> × N + <code>kb/fig/</code> +
-        <code>tasks/&lt;id&gt;.taskpad.json</code> + <code>manifest.json</code>。
-        导入 zip 会恢复题库与作业纸到内存，Chrome/Edge 下同时写回所选本地目录。
+        <code>tasks/&lt;id&gt;.taskpad.json</code> + <code>pwa/browser-data.json</code> + <code>manifest.json</code>。
+        导入 zip 会恢复题库、作业纸及名单/作业包/水印素材等浏览器数据；<b>引擎离线时也能完整备份/换机恢复</b>。
+        为安全起见，浏览器设置中的 engine token / API key 不导出。
       </p>
       <p>
-        <button class="btn primary" :disabled="busy || !kb.hasData" @click="exportZip">导出 zip（下载）</button>
-        <button class="btn" style="margin-left:8px" :disabled="busy" @click="importZip">导入 zip（恢复数据…）</button>
+        <button class="btn primary" :disabled="busy || !kb.hasData" @click="exportZip">导出离线项目包（下载）</button>
+        <button class="btn" style="margin-left:8px" :disabled="busy" @click="importZip">导入离线项目包（恢复数据…）</button>
         <button class="btn" style="margin-left:8px" :disabled="!caps.full" @click="connectDir"
           :title="caps.insecure ? writeHint : '需 Chrome/Edge（File System Access API），本机 localhost/https 打开'">连接本地 workspace 目录</button>
       </p>
@@ -152,8 +194,8 @@ async function connectDir() {
     <div class="card">
       <h3>zip 白名单规则（D14）</h3>
       <ul style="font-size:13px; line-height:1.9">
-        <li>包含：kb/*.xlsx（source of truth 题库）、kb/fig/（题图；当前示例仅 README 占位）、tasks/*.taskpad.json、manifest.json。</li>
-        <li>绝不包含：<code>.runtime/</code>（venv / uv 缓存 / Playwright 内核）、<code>kb/.history/</code>、settings.local.json / apikey 等敏感文件；导入端同样按白名单过滤（含 zip-slip / 路径穿越拦截）。</li>
+        <li>包含：kb/*.xlsx（source of truth 题库）、kb/fig/、tasks/*.taskpad.json、pwa/browser-data.json（名单/作业包/作业纸/水印素材等）、manifest.json。</li>
+        <li>绝不包含：<code>.runtime/</code>（venv / uv 缓存 / Playwright 内核）、<code>kb/.history/</code>、settings.local.json、engine token、API key 等敏感信息；导入端同样按白名单过滤（含 zip-slip / 路径穿越拦截）。</li>
         <li>真实教师数据只存在本地，导出 zip 请自行保管。</li>
       </ul>
     </div>

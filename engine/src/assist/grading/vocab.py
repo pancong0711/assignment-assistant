@@ -241,15 +241,22 @@ def save_vocab(ws, vocab: dict) -> Path:
         term = str(t.get("term") or "").strip()
         if not term:
             continue
-        terms.append({"term": term,
-                      "source": str(t.get("source") or "human"),
-                      "aliases": [str(a).strip() for a in (t.get("aliases") or [])
-                                  if str(a).strip()],
-                      "chapter": str(t.get("chapter") or ""),
-                      # D138：章内"块"（可选）；空串表示未归类
-                      "topic": str(t.get("topic") or "").strip(),
-                      "count": int(t.get("count") or 0),
-                      "updatedAt": str(t.get("updatedAt") or "")})
+        rec = {"term": term,
+               "source": str(t.get("source") or "human"),
+               "aliases": [str(a).strip() for a in (t.get("aliases") or [])
+                           if str(a).strip()],
+               "chapter": str(t.get("chapter") or ""),
+               # D138：章内"块"（可选）；空串表示未归类
+               "topic": str(t.get("topic") or "").strip(),
+               "count": int(t.get("count") or 0),
+               "updatedAt": str(t.get("updatedAt") or "")}
+        # D238：课程知识点集合的稳定 id / 跨章来源 / 证据。旧字段保持原样，
+        # 下游只认 term 的代码不受影响；分析/关联可改用 id。
+        for key in ("id", "chapters", "source_files", "evidence",
+                    "merged_from", "importance"):
+            if key in t and t.get(key) not in (None, "", [], {}):
+                rec[key] = t[key]
+        terms.append(rec)
     terms = terms[:MAX_TERMS]
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"version": int(vocab.get("version") or 1), "terms": terms},
@@ -352,3 +359,108 @@ def add_term(ws, term: str, *, aliases: "list[str] | None" = None,
     hit["updatedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
     save_vocab(ws, vocab)
     return {"ok": True, "term": hit, "file": str(vocab_path(ws))}
+
+
+def merge_course_terms(ws, items: "list[dict]", *, source: str = "materials-ai") -> dict:
+    """D238：把教师确认的课程知识点集合合并进受控词表（幂等）。
+
+    原则：
+    - 规范名/别名命中已有词条 → 合并别名、来源、章节，保留教师规范名与 id；
+    - 新概念 → 新增词条，带稳定 id、chapters、source_files、evidence；
+    - 冲突别名不静默改归属，进入 conflicts 供教师核查。
+    """
+    data = load_vocab(ws)
+    amap = alias_map(data)
+    by_term = {str(t.get("term")): t for t in data["terms"] if t.get("term")}
+    added: list[str] = []
+    updated: list[str] = []
+    conflicts: list[dict] = []
+    for raw in items or []:
+        if not isinstance(raw, dict):
+            continue
+        term = str(raw.get("term") or "").strip()
+        if not term:
+            continue
+        aliases = [str(a).strip() for a in (raw.get("aliases") or [])
+                   if str(a).strip() and str(a).strip() != term]
+        canon = term
+        for key in [_norm_key(term)] + [_norm_key(a) for a in aliases]:
+            if key in amap:
+                canon = amap[key]
+                break
+        hit = by_term.get(canon)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        if hit is None:
+            hit = {
+                "term": canon, "source": str(source or "materials-ai"),
+                "aliases": [], "chapter": str(raw.get("chapter") or ""),
+                "topic": str(raw.get("topic") or "").strip(),
+                "count": 0, "updatedAt": now,
+                "id": str(raw.get("id") or ""),
+                "chapters": [str(c) for c in (raw.get("chapters") or []) if str(c)],
+                "source_files": [str(f) for f in (raw.get("source_files") or []) if str(f)],
+                "evidence": [str(e) for e in (raw.get("evidence") or []) if str(e)],
+                "importance": str(raw.get("importance") or ""),
+            }
+            if not hit["id"]:
+                hit["id"] = "kp-" + __import__("hashlib").sha1(
+                    _norm_key(canon).encode("utf-8")).hexdigest()[:12]
+            if not hit["chapters"] and hit["chapter"]:
+                hit["chapters"] = [hit["chapter"]]
+            data["terms"].append(hit)
+            by_term[canon] = hit
+            amap[_norm_key(canon)] = canon
+            for a in aliases:
+                owner = amap.get(_norm_key(a))
+                if owner and owner != canon:
+                    conflicts.append({"alias": a, "owner": owner, "incoming": canon})
+                    continue
+                amap[_norm_key(a)] = canon
+                hit["aliases"].append(a)
+            added.append(canon)
+            continue
+        # 已有词条：合并但不改教师的规范名/topic（除非原来为空）。
+        if term != canon and term not in hit.get("aliases", []):
+            hit.setdefault("aliases", []).append(term)
+        for a in aliases:
+            owner = amap.get(_norm_key(a))
+            if owner and owner != canon:
+                conflicts.append({"alias": a, "owner": owner, "incoming": canon})
+                continue
+            if a not in hit.get("aliases", []):
+                hit.setdefault("aliases", []).append(a)
+            amap[_norm_key(a)] = canon
+        if not hit.get("chapter") and raw.get("chapter"):
+            hit["chapter"] = str(raw["chapter"])
+        chapters = list(hit.get("chapters") or [])
+        for c in (raw.get("chapters") or []):
+            if str(c) and str(c) not in chapters:
+                chapters.append(str(c))
+        if chapters:
+            hit["chapters"] = chapters
+        files = list(hit.get("source_files") or [])
+        for f in (raw.get("source_files") or []):
+            if str(f) and str(f) not in files:
+                files.append(str(f))
+        if files:
+            hit["source_files"] = files
+        ev = list(hit.get("evidence") or [])
+        for e in (raw.get("evidence") or []):
+            if str(e) and str(e) not in ev:
+                ev.append(str(e))
+        if ev:
+            hit["evidence"] = ev
+        if not hit.get("id"):
+            hit["id"] = str(raw.get("id") or "") or (
+                "kp-" + __import__("hashlib").sha1(
+                    _norm_key(canon).encode("utf-8")).hexdigest()[:12])
+        if raw.get("importance") == "core":
+            hit["importance"] = "core"
+        else:
+            hit.setdefault("importance", str(raw.get("importance") or ""))
+        hit["updatedAt"] = now
+        updated.append(canon)
+    save_vocab(ws, data)
+    return {"ok": True, "added": added, "updated": updated,
+            "conflicts": conflicts, "total": len(data["terms"]),
+            "file": str(vocab_path(ws))}

@@ -9,6 +9,7 @@ import {
 /** 作业纸 store：当前正在设计的作业纸 + 已保存作业纸清单（library，localStorage）。 */
 
 const LS_KEY = 'assignment-assistant.taskpads.v1'
+const LS_PENDING_KEY = 'assignment-assistant.taskpads.pending.v1'
 
 interface PersistedPad { id: string; json: string }
 
@@ -21,12 +22,38 @@ function loadSaved(): PersistedPad[] {
   }
 }
 
+function loadPendingIds(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS_PENDING_KEY) ?? '[]')
+    return Array.isArray(raw) ? raw.map(String).filter(Boolean) : []
+  } catch { return [] }
+}
+
 export const useTaskpadStore = defineStore('taskpad', {
   state: () => ({
     current: emptyTaskpad() as Taskpad,
     saved: loadSaved() as PersistedPad[],
+    /** 引擎离线时保存过的作业纸 id；再次保存成功后清除。 */
+    pendingSaveIds: loadPendingIds() as string[],
   }),
+  getters: {
+    pendingSync(state): boolean { return state.pendingSaveIds.length > 0 },
+    pendingCount(state): number { return state.pendingSaveIds.length },
+  },
   actions: {
+    persistPending() {
+      try { localStorage.setItem(LS_PENDING_KEY, JSON.stringify(this.pendingSaveIds)) } catch { /* noop */ }
+    },
+    markPendingSave(id: string) {
+      const pid = String(id || '').trim()
+      if (pid && !this.pendingSaveIds.includes(pid)) this.pendingSaveIds.push(pid)
+      this.persistPending()
+    },
+    clearPendingSave(id: string) {
+      const pid = String(id || '').trim()
+      this.pendingSaveIds = this.pendingSaveIds.filter((x) => x !== pid)
+      this.persistPending()
+    },
     reset() {
       this.current = emptyTaskpad()
     },
@@ -133,7 +160,9 @@ export const useTaskpadStore = defineStore('taskpad', {
     toJson(): string {
       return serializeTaskpad(this.current)
     },
-    saveToLibrary(): string {
+    /** 保存当前作业纸：localStorage 恒写；引擎在线时再写 `<ws>/tasks/`。
+     *  返回引擎落盘结果，调用方必须据此提示“仅本机/已写盘”，不能静默假成功。 */
+    async saveToLibrary(): Promise<{ id: string; engineOk: boolean; error?: string; path?: string }> {
       const entry: PersistedPad = { id: this.current.id, json: this.toJson() }
       const exist = this.saved.findIndex((s) => s.id === entry.id)
       if (exist >= 0) this.saved[exist] = entry
@@ -141,8 +170,10 @@ export const useTaskpadStore = defineStore('taskpad', {
       localStorage.setItem(LS_KEY, JSON.stringify(this.saved))
       // D120-Q5：同时落盘 `<ws>/tasks/<padId>.taskpad.json` ——
       // 否则作业包（磁盘）只存 padId 引用，换浏览器/清缓存后变成悬空引用。
-      void persistTaskpadToDisk(entry.json)
-      return entry.id
+      const rep = await persistTaskpadToDisk(entry.json)
+      if (rep.engineOk) this.clearPendingSave(entry.id)
+      else this.markPendingSave(entry.id)
+      return { id: entry.id, ...rep }
     },
     /** D162：从清单删除作业纸。
      *
@@ -233,17 +264,28 @@ export const useTaskpadStore = defineStore('taskpad', {
 let lastTaskpadPersist = ''
 export function lastTaskpadPersistMessage(): string { return lastTaskpadPersist }
 
-async function persistTaskpadToDisk(jsonText: string): Promise<void> {
+async function persistTaskpadToDisk(
+  jsonText: string,
+): Promise<{ engineOk: boolean; error?: string; path?: string }> {
+  let engineUrl = ''
   try {
     const { useSettingsStore } = await import('./settings')
     const { saveTaskpadToEngine } = await import('../lib/engineClient')
     const st = useSettingsStore()
+    engineUrl = st.engineUrl
     const pad = JSON.parse(jsonText) as Record<string, unknown>
     const rep = await saveTaskpadToEngine(st.engineUrl, st.engineToken, pad)
-    lastTaskpadPersist = rep?.ok
-      ? `已落盘 ${rep.path}`
-      : `未落盘：${rep?.error || '引擎离线'}（数据仍在浏览器 localStorage）`
+    if (rep?.ok) {
+      lastTaskpadPersist = `已落盘 ${rep.path}`
+      return { engineOk: true, path: String(rep.path || '') }
+    }
+    const error = String(rep?.error || '引擎未连接')
+    lastTaskpadPersist = `未落盘：${error}（作业纸已保存在浏览器 localStorage）`
+    return { engineOk: false, error }
   } catch (e) {
-    lastTaskpadPersist = `落盘失败：${String((e as Error).message || e)}`
+    // fetch 层失败时不要只留下浏览器裸的 Failed to fetch。
+    const error = `引擎未连接（${engineUrl || '未知地址'}）：${String((e as Error)?.message || e)}`
+    lastTaskpadPersist = `未落盘：${error}（作业纸已保存在浏览器 localStorage）`
+    return { engineOk: false, error }
   }
 }

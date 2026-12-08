@@ -651,8 +651,13 @@ export const useRosterStore = defineStore('roster', {
 
 /* ---------------- D120：名单自动落盘（浏览器 → workspace 磁盘） ---------------- */
 
-/** classId/班级名 → classDir（`classes/<班级>`）。优先 classmap，其次目录名。 */
-async function classDirOfRoster(cls: { id: string; name?: string }): Promise<string> {
+/** classId/班级名 → classDir（`classes/<班级>`）。优先 classmap，其次目录名。
+ *
+ * D242：快照与 roster 落盘必须使用同一个 classDir。此前 RosterView 自己拼
+ * `classes/<班级名>`，而 roster 自动落盘会先查学习通 classmap；若班级被映射到
+ * 另一个目录，roster 与 roster-tags 快照会写到两处，批阅按快照读时就像“名单没更新”。
+ */
+export async function classDirOfRoster(cls: { id: string; name?: string }): Promise<string> {
   try {
     const { useSettingsStore } = await import('./settings')
     const { fetchXxtClassMap } = await import('../lib/engineClient')

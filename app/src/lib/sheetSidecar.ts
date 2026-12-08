@@ -95,3 +95,119 @@ export function buildSheetSidecar(input: {
 export function sidecarFileName(htmlName: string): string {
   return htmlName.replace(/\.html?$/i, '') + '.json'
 }
+
+/** D245：从下载的 sidecar 文件恢复为可核对对象；只做结构校验，不信任任意 JSON。 */
+export function parseSheetSidecar(raw: unknown): SheetSidecar {
+  const o = raw as Partial<SheetSidecar> | null
+  if (!o || typeof o !== 'object' || o.kind !== 'class-sheet-output'
+      || o.version !== 1 || !Array.isArray(o.students) || !Array.isArray(o.pads)) {
+    throw new Error('不是有效的整班输出 sidecar（需要 kind=class-sheet-output/version=1）')
+  }
+  return {
+    version: 1,
+    kind: 'class-sheet-output',
+    generatedAt: String(o.generatedAt || ''),
+    packId: String(o.packId || ''),
+    ...(o.packName ? { packName: String(o.packName) } : {}),
+    purpose: o.purpose === 'download' ? 'download' : 'print',
+    pads: o.pads.map((p) => ({ padId: String(p?.padId || ''), tag: String(p?.tag || '') })),
+    students: o.students.map((s) => ({
+      name: String(s?.name || ''),
+      ...(s?.number ? { number: String(s.number) } : {}),
+      ...(s?.tag ? { tag: String(s.tag) } : {}),
+      ...(s?.padId ? { padId: String(s.padId) } : {}),
+    })).filter((s) => s.name),
+    options: {
+      includeAnswers: !!o.options?.includeAnswers,
+      includeWatermark: !!o.options?.includeWatermark,
+      includePageText: !!o.options?.includePageText,
+    },
+    unboundTags: Array.isArray(o.unboundTags) ? o.unboundTags.map(String) : [],
+    counts: { students: Number(o.counts?.students || 0), pads: Number(o.counts?.pads || 0) },
+  }
+}
+
+export interface SidecarAuditRow {
+  auditTag?: string
+  auditPadId?: string
+  rosterTag?: string
+  currentRosterTag?: string
+}
+
+export interface SidecarCompareRow {
+  name: string
+  number?: string
+  printedTag: string
+  currentTag: string
+  auditTag?: string
+  printedPadId?: string
+  auditPadId?: string
+  issues: Array<'missing-current' | 'tag-changed-current' | 'tag-changed-snapshot' | 'pad-conflict'>
+}
+
+export interface SidecarCompareResult {
+  packMismatch: boolean
+  sidecarPackId: string
+  currentPackId: string
+  checked: number
+  counts: { missingCurrent: number; tagChangedCurrent: number
+            tagChangedSnapshot: number; padConflict: number; clean: number }
+  rows: SidecarCompareRow[]
+  unboundTags: string[]
+}
+
+/** D245：把「当时打印的 sidecar」与当前 roster / 当前 tag 审计结果自动对照。
+ *  只读、不改任何数据；调用方负责把 rows 中非 clean 项展示给教师。 */
+export function compareSheetSidecar(input: {
+  sidecar: SheetSidecar
+  currentPackId?: string
+  rosterStudents: Array<{ name: string; number?: string; tag?: string }>
+  auditRows?: Record<string, SidecarAuditRow>
+}): SidecarCompareResult {
+  const byNumber = new Map<string, { name: string; number?: string; tag?: string }>()
+  const byName = new Map<string, { name: string; number?: string; tag?: string }>()
+  for (const s of input.rosterStudents) {
+    byName.set(String(s.name || ''), s)
+    if (String(s.number || '').trim()) byNumber.set(String(s.number).trim(), s)
+  }
+  const counts = { missingCurrent: 0, tagChangedCurrent: 0,
+                   tagChangedSnapshot: 0, padConflict: 0, clean: 0 }
+  const rows: SidecarCompareRow[] = []
+  for (const s of input.sidecar.students) {
+    const cur = (s.number ? byNumber.get(String(s.number).trim()) : undefined) || byName.get(s.name)
+    const audit = input.auditRows?.[s.name]
+    const issues: SidecarCompareRow['issues'] = []
+    const printedTag = String(s.tag || '')
+    const currentTag = String(cur?.tag || '')
+    if (!cur) issues.push('missing-current')
+    else if (currentTag !== printedTag) issues.push('tag-changed-current')
+    if (audit && String(audit.rosterTag || '') !== printedTag) issues.push('tag-changed-snapshot')
+    if (s.padId && audit?.auditPadId && String(audit.auditPadId) !== String(s.padId)) {
+      issues.push('pad-conflict')
+    }
+    if (issues.includes('missing-current')) counts.missingCurrent++
+    if (issues.includes('tag-changed-current')) counts.tagChangedCurrent++
+    if (issues.includes('tag-changed-snapshot')) counts.tagChangedSnapshot++
+    if (issues.includes('pad-conflict')) counts.padConflict++
+    if (!issues.length) counts.clean++
+    if (issues.length) {
+      rows.push({
+        name: s.name, number: s.number, printedTag, currentTag,
+        ...(audit?.auditTag ? { auditTag: String(audit.auditTag) } : {}),
+        ...(s.padId ? { printedPadId: String(s.padId) } : {}),
+        ...(audit?.auditPadId ? { auditPadId: String(audit.auditPadId) } : {}),
+        issues,
+      })
+    }
+  }
+  return {
+    packMismatch: !!input.sidecar.packId
+      && !!input.currentPackId && input.sidecar.packId !== input.currentPackId,
+    sidecarPackId: input.sidecar.packId,
+    currentPackId: String(input.currentPackId || ''),
+    checked: input.sidecar.students.length,
+    counts,
+    rows,
+    unboundTags: input.sidecar.unboundTags || [],
+  }
+}

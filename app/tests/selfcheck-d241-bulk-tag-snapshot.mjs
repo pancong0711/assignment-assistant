@@ -9,6 +9,7 @@ const root = join(appRoot, '..')
 const view = fs.readFileSync(join(appRoot, 'src/views/RosterView.vue'), 'utf8')
 const client = fs.readFileSync(join(appRoot, 'src/lib/engineClient.ts'), 'utf8')
 const snapshots = fs.readFileSync(join(root, 'engine/src/assist/grading/snapshots.py'), 'utf8')
+const grading = fs.readFileSync(join(appRoot, 'src/components/AiGradingPanel.vue'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(join(appRoot, 'package.json'), 'utf8'))
 const errors = []
 const must = (c, m) => { if (!c) errors.push(m) }
@@ -30,6 +31,18 @@ must(/manualTag: !!x\.manualTag/.test(view), '快照 payload 未记录 manualTag
 must(/manualTag\?: boolean/.test(client), 'engineClient 类型未支持 manualTag')
 must(/row\["manualTag"\] = bool/.test(snapshots), '引擎快照未保留 manualTag')
 
+// 4) D242：快照与 roster 使用同一 classDir；网络/写盘失败必须给出可读原因
+must(/classDirOfRoster/.test(view), '快照未复用 roster 的 classmap classDir 解析')
+must(/引擎未连接或快照接口中断/.test(client),
+  'saveTagsSnapshot 未把 Failed to fetch 转成可操作提示')
+must(/_WIN_BAD_FILENAME_CHARS/.test(snapshots), '引擎未对 packId 做 Windows 文件名安全化')
+
+// 5) D245：快照默认跟当前作业纸包 + 打印 sidecar 自动对照入口
+must(/snapshotPackIsCurrent/.test(view), '快照未显示/校验当前作业纸包')
+must(/请输入作业包 id/.test(view), '刷新快照覆盖前缺少强确认')
+must(/读取打印 sidecar 对照/.test(grading), 'AI 批阅页缺少 sidecar 读取对照按钮')
+must(/compareSheetSidecar/.test(grading), 'AI 批阅页未接 sidecar 自动比对')
+
 must(/selfcheck:d241/.test(String(pkg.scripts?.['selfcheck'] || '')), 'selfcheck 链未接入 d241')
 must(!!pkg.scripts?.['selfcheck:d241'], 'package.json 缺少 selfcheck:d241')
 
@@ -40,4 +53,6 @@ if (errors.length) {
 console.log('✓ 批量打 tag 走 setManualTag（manualTag=true，重算不覆盖）')
 console.log('✓ 已有快照不自动覆盖，但明确提示「刷新快照」同步手动 tag')
 console.log('✓ 快照 payload 使用当前 roster tag，并记录 manualTag/punish 来源')
+console.log('✓ D242 快照复用 roster classDir，失败返回可读原因而非 Failed to fetch')
+console.log('✓ D245 快照默认跟随当前包 + AI 批阅 sidecar 自动对照入口')
 console.log('✓ D241 selfcheck 已接入 npm run selfcheck')

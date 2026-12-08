@@ -1,1 +1,1 @@
-export { buildSheetSidecar, sidecarFileName } from '../src/lib/sheetSidecar'
+export { buildSheetSidecar, sidecarFileName, parseSheetSidecar, compareSheetSidecar } from '../src/lib/sheetSidecar'

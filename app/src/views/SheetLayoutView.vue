@@ -314,17 +314,27 @@ const pageTextOn = computed({
 })
 
 /** 导出 JSON（D45：从④段触发 → 委托 SheetOutputSection；此处保留「仅保存」） */
-function saveOnly() {
-  pad.saveToLibrary()
+async function saveOnly() {
+  const saved = await pad.saveToLibrary()
   // D89-N1/N2：若已选作业包，自动把本张作业纸纳入包（tag 取 target_tag/推断）
   const pk = packStore.currentId
+  let packOffline = false
   if (pk) {
     const tag = pad.current.target_tag ?? ''
     packStore.addPad(pad.current.id, tag)
-    packStore.mutate({ action: 'save', id: pk, pack: packStore.current ?? {} })
-    notify(`已保存作业纸「${pad.current.id}」并纳入作业包「${pk}」（继续编辑会覆盖同名条目）。`)
+    const r = await packStore.mutate({ action: 'save', id: pk, pack: packStore.current ?? {} })
+    packOffline = !!r.offline
+  }
+  if (!saved.engineOk || packOffline) {
+    const why = saved.error || (packOffline ? '作业包写盘失败' : '引擎未连接')
+    notify(`⚠ 已保存到本浏览器，但引擎未连接：作业纸/作业包尚未写盘（${why}）。`
+      + '请启动 start.bat 或检查引擎地址后，重新点「仅保存」/「保存作业包」。')
+    return
+  }
+  if (pk) {
+    notify(`已保存作业纸「${pad.current.id}」并写入作业包「${pk}」（继续编辑会覆盖同名条目）。`)
   } else {
-    notify('已保存到作业纸清单（③段清单可见；继续编辑会覆盖同名条目）。提示：可在顶部「作业包」栏新建包以按次作业组织。')
+    notify('已保存到作业纸清单并写盘（③段清单可见；继续编辑会覆盖同名条目）。提示：可在顶部「作业包」栏新建包以按次作业组织。')
   }
 }
 </script>

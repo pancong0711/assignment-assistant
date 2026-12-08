@@ -7,9 +7,40 @@ import { useSettingsStore } from './settings'
  *  在线：读写引擎 <ws>/packs/；离线：退回 localStorage（仅本浏览器，界面提示）。 */
 
 const LS_KEY = 'assignment-assistant.packs.v1'
+const LS_PENDING_KEY = 'assignment-assistant.packs.pending.v1'
 
 function loadLocal(): Pack[] {
   try { return JSON.parse(localStorage.getItem(LS_KEY) ?? '[]') as Pack[] } catch { return [] }
+}
+
+interface PendingPacks { saves: string[]; deletes: string[] }
+function loadPending(): PendingPacks {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS_PENDING_KEY) ?? '{}') as Partial<PendingPacks>
+    return {
+      saves: Array.isArray(raw.saves) ? raw.saves.map(String).filter(Boolean) : [],
+      deletes: Array.isArray(raw.deletes) ? raw.deletes.map(String).filter(Boolean) : [],
+    }
+  } catch { return { saves: [], deletes: [] } }
+}
+
+/** 引擎返回的远端清单 + 本地尚未同步的作业包。本地待同步项优先，避免 refresh
+ *  把离线期间新建/修改的包直接覆盖掉（这是此前“引擎一上线包就消失”的根因）。 */
+function mergePacksPreservingPending(
+  remote: Pack[], local: Pack[], pending: PendingPacks,
+): Pack[] {
+  const saves = new Set(pending.saves)
+  const deletes = new Set(pending.deletes)
+  const localById = new Map(local.map((p) => [p.id, p]))
+  const out: Pack[] = []
+  for (const p of remote) {
+    if (deletes.has(p.id)) continue
+    out.push(saves.has(p.id) ? (localById.get(p.id) ?? p) : p)
+  }
+  for (const p of local) {
+    if (saves.has(p.id) && !out.some((x) => x.id === p.id)) out.push(p)
+  }
+  return out
 }
 
 export const usePackStore = defineStore('packs', {
@@ -19,10 +50,20 @@ export const usePackStore = defineStore('packs', {
     loaded: false as boolean,
     online: false as boolean,
     error: '' as string,
+    /** 引擎离线期间保存过、尚未写盘的 packId；启动引擎后仍需教师再保存一次。 */
+    pendingSaveIds: loadPending().saves as string[],
+    /** 引擎离线期间删除的 packId；刷新时先压住远端旧副本，避免“删了又回来”。 */
+    pendingDeleteIds: loadPending().deletes as string[],
   }),
   getters: {
     current(state): Pack | null {
       return state.packs.find((p) => p.id === state.currentId) || null
+    },
+    pendingSync(state): boolean {
+      return state.pendingSaveIds.length > 0 || state.pendingDeleteIds.length > 0
+    },
+    pendingCount(state): number {
+      return state.pendingSaveIds.length + state.pendingDeleteIds.length
     },
     /** 当前包内的作业纸引用（seq）；无包 → 空。 */
     currentPadRefs(state): { padId: string; tag: string }[] {
@@ -39,7 +80,34 @@ export const usePackStore = defineStore('packs', {
   },
   actions: {
     persistLocal() {
-      try { localStorage.setItem(LS_KEY, JSON.stringify(this.packs)) } catch { /* 容量/隐私降级 */ }
+      try {
+        localStorage.setItem(LS_KEY, JSON.stringify(this.packs))
+        localStorage.setItem(LS_PENDING_KEY, JSON.stringify({
+          saves: this.pendingSaveIds, deletes: this.pendingDeleteIds,
+        } satisfies PendingPacks))
+      } catch { /* 容量/隐私降级 */ }
+    },
+    markPendingSave(id: string) {
+      const pid = String(id || '').trim()
+      if (!pid) return
+      this.pendingDeleteIds = this.pendingDeleteIds.filter((x) => x !== pid)
+      if (!this.pendingSaveIds.includes(pid)) this.pendingSaveIds.push(pid)
+    },
+    markPendingDelete(id: string) {
+      const pid = String(id || '').trim()
+      if (!pid) return
+      this.pendingSaveIds = this.pendingSaveIds.filter((x) => x !== pid)
+      if (!this.pendingDeleteIds.includes(pid)) this.pendingDeleteIds.push(pid)
+    },
+    clearPending(id: string) {
+      const pid = String(id || '').trim()
+      this.pendingSaveIds = this.pendingSaveIds.filter((x) => x !== pid)
+      this.pendingDeleteIds = this.pendingDeleteIds.filter((x) => x !== pid)
+    },
+    mergeRemotePreservingPending(remote: Pack[]): Pack[] {
+      return mergePacksPreservingPending(remote, this.packs, {
+        saves: this.pendingSaveIds, deletes: this.pendingDeleteIds,
+      })
     },
     async refresh(): Promise<Pack[]> {
       const settings = useSettingsStore()
@@ -47,10 +115,13 @@ export const usePackStore = defineStore('packs', {
       try {
         const r = await fetchPacks(settings.engineUrl, settings.engineToken)
         if (r && Array.isArray(r.packs)) {
-          this.packs = r.packs
+          this.packs = this.mergeRemotePreservingPending(r.packs)
           this.loaded = true
           this.online = true
           this.persistLocal()
+          if (this.pendingSync) {
+            this.error = `有 ${this.pendingCount} 个本地作业包尚未同步到引擎；请重新保存后确认。`
+          }
         }
         return this.packs
       } catch (e) {
@@ -63,7 +134,7 @@ export const usePackStore = defineStore('packs', {
     /** 保存/删除/重命名（在线写引擎；离线写本地）。 */
     async mutate(payload: {
       action?: 'save' | 'delete' | 'rename'; id: string; new_id?: string; pack?: Partial<Pack>
-    }): Promise<{ ok: boolean; error?: string }> {
+    }): Promise<{ ok: boolean; error?: string; offline?: boolean }> {
       const settings = useSettingsStore()
       // 乐观本地更新（离线也能用；在线随后以引擎为准覆盖）
       const applyLocal = () => {
@@ -87,8 +158,10 @@ export const usePackStore = defineStore('packs', {
       try {
         const r = await savePack(settings.engineUrl, settings.engineToken, payload)
         if (r && Array.isArray(r.packs)) {
-          this.packs = r.packs
           this.online = true
+          this.clearPending(payload.id)
+          if (payload.action === 'rename' && payload.new_id) this.clearPending(payload.new_id)
+          this.packs = this.mergeRemotePreservingPending(r.packs)
           this.persistLocal()
           if (!this.currentId && this.packs.length === 1) this.currentId = this.packs[0].id
           return { ok: !!r.ok, error: r.error }
@@ -96,9 +169,17 @@ export const usePackStore = defineStore('packs', {
         applyLocal()
         return { ok: true }
       } catch {
+        // 保存绝不能静默假成功：本地清单继续可用，但必须让调用方显示“仅本机”。
         applyLocal()
         this.online = false
-        return { ok: true }
+        if (payload.action === 'delete') this.markPendingDelete(payload.id)
+        else {
+          this.markPendingSave(payload.id)
+          if (payload.action === 'rename' && payload.new_id) this.markPendingSave(payload.new_id)
+        }
+        this.persistLocal()
+        return { ok: true, offline: true,
+                 error: `引擎未连接（${useSettingsStore().engineUrl}）：已仅保存到本浏览器，启动引擎后请重新保存` }
       }
     },
     newPack(id: string): boolean {

@@ -1495,6 +1495,12 @@ class Handler(BaseHTTPRequestHandler):
             except _sn.SnapshotError as exc:
                 self._json({"ok": False, "error": str(exc)}, 400)
                 return
+            except Exception as exc:  # noqa: BLE001 —— 任何意外都必须回 JSON，不能让线程断流
+                logger.exception("[快照] 写入接口未捕获异常")
+                self._json({"ok": False,
+                            "error": f"快照写入失败：{exc}",
+                            "errorType": type(exc).__name__}, 500)
+                return
             self._json(rep, 200 if rep.get("ok") else 400)
             return
         if u.path == "/roster/write":
@@ -2421,7 +2427,8 @@ class Handler(BaseHTTPRequestHandler):
                 client, used_model = build_client_for(ws_, provider, model,
                                                       session_prefix="materials")
                 rep = _ms.suggest_knowledge(client, ws_, chap, model=model or None,
-                                            files=raw_files or None)
+                                            files=raw_files or None,
+                                            provider=provider)
             except _ms.MaterialsError as exc:
                 self._json({"ok": False, "error": str(exc),
                             "detail": str(exc), "diagnostics": diagnostics}, 400)
@@ -2548,6 +2555,97 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(exc)}, 400)
                 return
             rep["chap"] = chap
+            rep["confirmed_by"] = confirm
+            self._json(rep)
+            return
+        if u.path == "/materials/integrate":
+            # D238：AI 概念级整合（章内 / 全课程）；只写候选，不自动生效。
+            payload: dict = {}
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    payload = json.loads(self.rfile.read(length).decode("utf-8")) or {}
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": f"bad json: {exc}"}, 400)
+                return
+            from .files import materials as _mi
+            from .grading.llm import (LLMAPIError, LLMConfigError,
+                                      build_client_for)
+            from .grading import providers as _provs
+            scope = str(payload.get("scope") or "chapter").strip().lower()
+            if scope not in ("chapter", "course"):
+                self._json({"ok": False, "error": f"未知 scope：{scope}"}, 400)
+                return
+            chap = str(payload.get("chap") or "").strip()
+            if scope == "chapter" and not chap:
+                self._json({"ok": False, "error": "章级整合缺少 chap"}, 400)
+                return
+            provider = str(payload.get("provider") or "").strip()
+            model = str(payload.get("model") or "").strip()
+            ws_ = Path(self.ws).resolve()
+            try:
+                llm_diag = _provs.effective_endpoint_info(
+                    ws_, provider=provider, model=model)
+                if not llm_diag.get("ok"):
+                    detail = "；".join(llm_diag.get("warnings") or []) or \
+                        llm_diag.get("error") or "LLM 配置不完整"
+                    self._json({"ok": False, "error": "AI 整合配置未通过",
+                                "detail": detail, "diagnostics": {"llm": llm_diag}}, 400)
+                    return
+                client, used_model = build_client_for(
+                    ws_, provider, model, session_prefix="materials-integrate")
+                rep = _mi.integrate_knowledge(
+                    client, ws_, scope=scope, chap=chap,
+                    model=model or None, provider=provider)
+            except _mi.MaterialsError as exc:
+                self._json({"ok": False, "error": str(exc), "detail": str(exc)}, 400)
+                return
+            except LLMConfigError as exc:
+                self._json({"ok": False, "error": "LLM 配置不可用",
+                            "detail": str(exc)}, 400)
+                return
+            except LLMAPIError as exc:
+                self._json({"ok": False, "error": "AI 整合失败",
+                            "detail": str(exc)[:1200],
+                            "errorType": type(exc).__name__}, 500)
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": "AI 整合失败",
+                            "detail": str(exc)[:1200],
+                            "errorType": type(exc).__name__}, 500)
+                return
+            rep["ok"] = True
+            rep["provider"] = str(llm_diag.get("provider") or provider)
+            rep["model"] = str(used_model or llm_diag.get("model") or model or "")
+            rep["diagnostics"] = {"llm": {**llm_diag,
+                                          "provider": rep["provider"],
+                                          "model": rep["model"]}}
+            self._json(rep)
+            return
+        if u.path == "/materials/course-confirm":
+            # D238：教师确认课程知识点集合 → 冻结并同步受控词表。
+            payload: dict = {}
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    payload = json.loads(self.rfile.read(length).decode("utf-8")) or {}
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": f"bad json: {exc}"}, 400)
+                return
+            confirm = str(payload.get("confirm") or "").strip()
+            if not confirm:
+                self._json({"ok": False, "denied": True,
+                            "error": "确认课程知识点集合必须由教师显式确认（缺少 confirm）"},
+                           403)
+                return
+            from .files import materials as _mcc
+            try:
+                rep = _mcc.confirm_course_knowledge(
+                    Path(self.ws).resolve(), force=bool(payload.get("force")),
+                    confirmed_by=confirm)
+            except _mcc.MaterialsError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
             rep["confirmed_by"] = confirm
             self._json(rep)
             return
@@ -4854,9 +4952,18 @@ class Handler(BaseHTTPRequestHandler):
             if ai.is_file():
                 try:
                     data = json.loads(ai.read_text(encoding="utf-8"))
-                    out["data"] = data
-                    out["preview"] = _mp.render_knowledge_md(data)
-                    out["terms"] = [str(k.get("term")) for k in (data.get("knowledge") or [])
+                    integration = data.get("integration") if isinstance(data.get("integration"), dict) else {}
+                    use_integrated = (integration.get("status") == "done"
+                                      and isinstance(integration.get("knowledge"), list))
+                    payload = ({**data, "knowledge": integration.get("knowledge") or [],
+                                "logic": integration.get("logic") or data.get("logic") or [],
+                                "notes": integration.get("notes") or data.get("notes") or "",
+                                "generatedAt": integration.get("generatedAt") or data.get("generatedAt")}
+                               if use_integrated else data)
+                    out["data"] = payload
+                    out["usedIntegration"] = bool(use_integrated)
+                    out["preview"] = _mp.render_knowledge_md(payload)
+                    out["terms"] = [str(k.get("term")) for k in (payload.get("knowledge") or [])
                                     if isinstance(k, dict) and k.get("term")]
                 except Exception as exc:  # noqa: BLE001
                     out["ok"] = False
@@ -5016,13 +5123,21 @@ class Handler(BaseHTTPRequestHandler):
                         "chap": chap, "llm": llm_diag, "source": src_diag})
             return
         elif u.path == "/materials/list":
-            # D131-T21d：课堂资料章节清单（PWA 只读展示；抽取/确认仍走 CLI 以保教师把关）
+            # D131-T21d：课堂资料章节清单（PWA 展示 + 显式教师操作；D238 增加整合状态）
             from .files import materials as _mat
             ws_ = Path(self.ws).resolve()
             chaps = []
             for c in _mat.list_chaps(ws_):
                 d = _mat.chap_dir(ws_, c)
                 idx = _mat.read_index(ws_, c)
+                ai_data = {}
+                try:
+                    if (d / _mat.KNOW_AI).is_file():
+                        ai_data = json.loads((d / _mat.KNOW_AI).read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    ai_data = {}
+                integration = (ai_data.get("integration")
+                               if isinstance(ai_data.get("integration"), dict) else {})
                 chaps.append({
                     "chap": c,
                     "sources": len(_mat.list_sources(ws_, c)),
@@ -5030,6 +5145,11 @@ class Handler(BaseHTTPRequestHandler):
                     "chars": (idx.get("summary") or {}).get("chars", 0),
                     "hasAiSuggest": (d / _mat.KNOW_AI).is_file(),
                     "hasConfirmed": (d / _mat.KNOW_MD).is_file(),
+                    "hasIntegration": bool(integration.get("status") == "done"),
+                    "integrationStatus": str(integration.get("status") or ""),
+                    "integratedTerms": len(integration.get("knowledge") or []),
+                    "rawTermCount": int(ai_data.get("raw_term_count") or 0),
+                    "rawBatchCount": int(ai_data.get("batch_count") or 0),
                 })
             self._json({"ok": True, "root": str(_mat.materials_root(ws_)),
                         "chaps": chaps})
@@ -5045,11 +5165,32 @@ class Handler(BaseHTTPRequestHandler):
                 terms = _mat.knowledge_terms(ws_k, chap)
                 # D138：两层分类（章 → 主题 → 术语）供 PWA 分组展示
                 topics = _mat.knowledge_topics(ws_k, chap)
+                data = _mat._read_ai_data(ws_k, chap)
+                integration = data.get("integration") if isinstance(data.get("integration"), dict) else {}
             except Exception as exc:  # noqa: BLE001
                 self._json({"ok": False, "error": str(exc)[:200]}, 400)
                 return
             self._json({"ok": bool(md), "chap": chap, "terms": terms,
-                        "topics": topics, "markdown": md})
+                        "topics": topics, "markdown": md,
+                        "hasAiSuggest": bool(data),
+                        "hasIntegration": bool(integration.get("status") == "done"),
+                        "integrationStatus": str(integration.get("status") or ""),
+                        "integratedTerms": len(integration.get("knowledge") or []),
+                        "rawTermCount": int(data.get("raw_term_count") or 0),
+                        "rawBatchCount": int(data.get("batch_count") or 0)})
+            return
+        elif u.path == "/materials/course-knowledge":
+            # D238：课程级知识点集合（候选预览 / 已确认状态）
+            from .files import materials as _mck
+            try:
+                out = _mck.course_knowledge_summary(
+                    Path(self.ws).resolve(),
+                    include_preview=(str((urllib.parse.parse_qs(u.query).get("preview")
+                                         or ["1"])[0]) != "0"))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)[:300]}, 400)
+                return
+            self._json(out)
             return
         elif u.path == "/rules":
             # D130-T9：评阅规则卡读取（默认值 + 当前值 + 校验范围 + 可读摘要）

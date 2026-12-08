@@ -24,7 +24,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -61,12 +63,38 @@ def _class_root(ws, class_dir: str) -> Path:
     return d
 
 
+_WIN_BAD_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WIN_RESERVED_BASENAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
 def _safe_pack_id(pack_id: str) -> str:
-    """包名做文件名安全化（保留中文；禁路径分隔符与 ..）。"""
+    """包名做文件名安全化（保留中文；禁路径分隔符与 ..）。
+
+    D242：packId 是教师可读的包名，但落到快照/作答目录时会成为文件名。
+    Windows 不允许 ``: * ? " < > |`` 和控制字符，也把 CON/NUL 等保留名当作
+    设备名；这些值此前会一路传到 Path.write_text()，在 Windows 抛 OSError，
+    HTTP 线程直接断流，PWA 只能显示没有上下文的 ``Failed to fetch``。
+
+    这里只对**文件名层面**做安全化，并给改动过的名字追加原值哈希，避免
+    ``a:b`` 与 ``a?b`` 被压成同一个文件；快照 JSON 内仍保存原始 packId。
+    路径分隔符和 ``..`` 仍直接拒绝（不能靠替换掩盖路径越界）。
+    """
     p = str(pack_id or "").strip()
     if not p or p in (".", "..") or "/" in p or "\\" in p:
         raise SnapshotError(f"packId 非法：{pack_id!r}")
-    return p
+    safe = _WIN_BAD_FILENAME_CHARS.sub("_", p).rstrip(" .")
+    if not safe:
+        safe = "pack"
+    if safe.split(".", 1)[0].upper() in _WIN_RESERVED_BASENAMES:
+        safe = f"_{safe}"
+    if safe != p:
+        digest = hashlib.sha1(p.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+        safe = f"{safe[:80]}__{digest}"
+    return safe
 
 
 def tags_snapshot_path(ws, class_dir: str, pack_id: str) -> Path:
@@ -158,17 +186,27 @@ def write_tags_snapshot(ws, class_dir: str, pack_id: str, students,
     if p.is_file() and not force:
         return {"ok": True, "path": str(p), "count": _count_of(p), "created": False,
                 "skipped": "快照已存在（force=true 才覆盖）"}
-    hist = backup_tags_snapshot(ws, class_dir, pack_id, source) if p.is_file() else None
-    p.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "classDir": str(class_dir).strip().strip("/"),
-        "packId": str(pack_id),
-        "generatedAt": _now(),
-        "source": str(source or SOURCE_RECOMPUTE),
-        "students": rows,
-    }
-    _atomic_json(p, payload)
-    logger.info(f"[快照] 已写 roster-tags/{pack_id}.json（{len(rows)} 人，source={source}）")
+    try:
+        hist = backup_tags_snapshot(ws, class_dir, pack_id, source) if p.is_file() else None
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "classDir": str(class_dir).strip().strip("/"),
+            "packId": str(pack_id),
+            "generatedAt": _now(),
+            "source": str(source or SOURCE_RECOMPUTE),
+            "students": rows,
+        }
+        _atomic_json(p, payload)
+    except SnapshotError:
+        raise
+    except (OSError, UnicodeError) as exc:
+        # 盘满、权限、Windows 非法文件名/路径过长、非法 Unicode 等：必须转成
+        # 可读业务错误，否则 serve 线程异常退出，浏览器只会看到 Failed to fetch。
+        raise SnapshotError(f"快照写盘失败：{exc}") from exc
+    except Exception as exc:  # noqa: BLE001 —— 序列化等意外错误同样不能断 HTTP
+        raise SnapshotError(f"快照写入失败：{exc}") from exc
+    logger.info(f"[快照] 已写 roster-tags/{_safe_pack_id(pack_id)}.json"
+                f"（{len(rows)} 人，source={source}）")
     return {"ok": True, "path": str(p), "count": len(rows), "created": True,
             **({"historyPath": str(hist)} if hist else {})}
 

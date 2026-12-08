@@ -1915,6 +1915,49 @@ def materials_suggest(obj, chap, provider, model, files, max_chars, max_images,
                err=True)
 
 
+@materials_grp.command("integrate")
+@click.option("--chap", default="", help="章级整合的章节；--course 时不需要")
+@click.option("--course", "is_course", is_flag=True,
+              help="整合全课程所有章节（写出课程级候选，不自动生效）")
+@click.option("--provider", default="", help="覆盖 LLM provider（空=评阅段 provider）")
+@click.option("--model", default="", help="覆盖模型")
+@click.option("--max-chars", default=40000, type=int, show_default=True,
+              help="单次整合请求的候选 JSON 字符上限（超出自动分块）")
+@click.option("--workspace", "-w", default=None)
+@click.option("--verbose", "-v", is_flag=True)
+@click.pass_obj
+def materials_integrate(obj, chap, is_course, provider, model, max_chars,
+                        workspace, verbose):
+    """D238：AI 对多文件建议做概念级整合/去重（章级或课程级；不自动生效）。"""
+    from .files import materials as M
+    from .grading.llm import LLMAPIError, LLMConfigError, build_client_for
+    if not is_course and not chap:
+        raise click.ClickException("请指定 --chap，或使用 --course 做全课程整合")
+    ws = _setup(verbose or obj.get("verbose"), workspace)
+    try:
+        client, used_model = build_client_for(ws, provider, model,
+                                              session_prefix="materials-integrate")
+        rep = M.integrate_knowledge(
+            client, ws, scope="course" if is_course else "chapter", chap=chap,
+            model=model or None, provider=provider, max_chars=max_chars)
+    except M.MaterialsError as exc:
+        raise click.ClickException(str(exc))
+    except LLMConfigError as exc:
+        raise click.ClickException(f"LLM 未配置：{exc}")
+    except LLMAPIError as exc:
+        raise click.ClickException(f"AI 整合失败：{str(exc)[:800]}")
+    rep["provider"] = str(provider or "")
+    rep["model"] = str(used_model or model or "")
+    click.echo(json.dumps(rep, ensure_ascii=False, indent=2))
+    if is_course:
+        click.echo("\n提示：核对后用 `assist materials course-show` 预览，"
+                   "再用 `assist materials course-confirm --confirm teacher:cli` 生效。",
+                   err=True)
+    else:
+        click.echo(f"\n提示：核对后用 `assist materials confirm --chap {chap}` 生成本章清单。",
+                   err=True)
+
+
 @materials_grp.command("transcribe")
 @click.option("--chap", required=True)
 @click.option("--file", "files", multiple=True,
@@ -1996,6 +2039,41 @@ def materials_knowledge(obj, chap, workspace, verbose):
                            "hint": "" if md else
                            f"尚无生效清单：先 extract → suggest → confirm（章节 {chap}）"},
                           ensure_ascii=False, indent=2))
+
+
+@materials_grp.command("course-show")
+@click.option("--preview/--no-preview", default=True, show_default=True)
+@click.option("--workspace", "-w", default=None)
+@click.option("--verbose", "-v", is_flag=True)
+@click.pass_obj
+def materials_course_show(obj, preview, workspace, verbose):
+    """D238：查看课程级知识点候选与确认状态。"""
+    from .files import materials as M
+    ws = _setup(verbose or obj.get("verbose"), workspace)
+    click.echo(json.dumps(M.course_knowledge_summary(ws, include_preview=preview),
+                          ensure_ascii=False, indent=2))
+
+
+@materials_grp.command("course-confirm")
+@click.option("--confirm", required=True,
+              help="教师显式确认来源（如 teacher:cli）；缺省拒绝")
+@click.option("--force", is_flag=True, help="覆盖已有课程知识点集合（会记 journal）")
+@click.option("--workspace", "-w", default=None)
+@click.option("--verbose", "-v", is_flag=True)
+@click.pass_obj
+def materials_course_confirm(obj, confirm, force, workspace, verbose):
+    """D238：确认课程知识点集合 → md/json 冻结并同步受控词表。"""
+    from .files import materials as M
+    if not str(confirm or "").strip():
+        raise click.ClickException("确认课程知识点集合必须显式传入 --confirm")
+    ws = _setup(verbose or obj.get("verbose"), workspace)
+    try:
+        rep = M.confirm_course_knowledge(ws, force=force, confirmed_by=confirm)
+    except M.MaterialsError as exc:
+        raise click.ClickException(str(exc))
+    click.echo(json.dumps(rep, ensure_ascii=False, indent=2))
+    if not rep.get("ok"):
+        raise click.ClickException(rep.get("error") or "确认失败")
 
 
 @cli.group("rules", help="D130：评阅规则（全局 + 按题目来源分型；改数值后新批阅生效）")

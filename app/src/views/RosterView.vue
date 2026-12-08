@@ -8,7 +8,7 @@ import {
 import { columnScoreOf, scoreColumnsOf } from '../lib/rosterXlsx'
 import { computeScoresFiltered } from '../lib/roster'
 import type { PreviewTable } from '../lib/rosterXlsx'
-import { useRosterStore } from '../stores/roster'
+import { classDirOfRoster, useRosterStore } from '../stores/roster'
 import { useTaskpadStore } from '../stores/taskpad'
 import { usePackStore } from '../stores/packs'
 import { getKbDirHandle } from '../stores/kb'
@@ -274,11 +274,23 @@ const snapshotBusy = ref(false)
 
 const snapshotPackOptions = computed(() =>
   (packStore.packs || []).map((p) => ({ id: p.id, name: (p as any).name || p.id })))
+const snapshotPackIsCurrent = computed(() =>
+  !!snapshotPackId.value && snapshotPackId.value === packStore.currentId)
+
+/** D245：默认跟当前作业纸设计包一致，减少“选了别的包却刷新快照”的误操作。
+ *  用户主动改选后不强制拉回，只在写快照/刷新时做二次确认。 */
+watch(() => packStore.currentId, (id) => {
+  if (id && !snapshotPackId.value) snapshotPackId.value = id
+}, { immediate: true })
 
 async function freezeSnapshotIfChosen(force = false, sourceOverride = '') {
   const pid = String(snapshotPackId.value || '').trim()
-  const cd = activeClassDir.value
-  if (!pid || !cd) return null
+  const meta = roster.activeMeta
+  if (!pid || !meta) return null
+  // D242：与 roster 自动落盘同口径解析 classDir（classmap 优先），否则快照可能
+  // 写到 `classes/<班级名>`，而批阅/名单在 classmap 映射目录。
+  const cd = await classDirOfRoster({ id: meta.id, name: meta.name })
+  if (!cd) return null
   snapshotBusy.value = true
   try {
     const r = await saveTagsSnapshot(settingsStore.engineUrl, settingsStore.engineToken, {
@@ -332,9 +344,17 @@ async function syncSnapshotAfterManualTag(what = '手动 tag') {
 async function refreshSnapshot() {
   const pid = String(snapshotPackId.value || '').trim()
   if (!pid) return
-  if (!confirm(`用当前名单的 tag 覆盖「${pid}」已冻结的 roster 快照？\n\n`
-    + '这只应在本包尚未批阅，或教师确认要按新 tag 重做时使用。\n'
-    + '覆盖前会自动保留历史副本，可在批阅页「整包撤销」。继续？')) return
+  const currentPack = String(packStore.currentId || '').trim()
+  const differs = !!currentPack && pid !== currentPack
+  const base = `将用当前名单的 tag 覆盖作业包「${pid}」已冻结的 roster 快照。\n`
+    + `名单人数：${roster.students.length} 人\n`
+    + (differs ? `\n⚠ 该包不是当前作业纸设计包「${currentPack}」。\n`
+        + '这会使该包后续批阅/tag 审计以本次名单为准；如果选错包，历史 tag 关联会被新快照覆盖。\n' : '')
+    + '\n覆盖前会自动保留历史副本，可在批阅页「整包撤销」。'
+  if (differs) {
+    const typed = window.prompt(base + `\n\n如确认覆盖，请输入作业包 id：${pid}`)
+    if (typed !== pid) return
+  } else if (!confirm(base + '\n\n继续？')) return
   await freezeSnapshotIfChosen(true)
 }
 
@@ -343,6 +363,15 @@ async function refreshSnapshot() {
 async function onSnapshotPackChange() {
   snapshotMsg.value = ''
   if (!snapshotPackId.value) return
+  if (packStore.currentId && snapshotPackId.value !== packStore.currentId) {
+    if (!window.confirm(
+      `⚠ 所选关联包「${snapshotPackId.value}」不是当前作业纸设计包「${packStore.currentId}」。\n\n`
+      + '快照会使用当前名单的 tag，但后续整班预览/批阅通常按当前作业纸设计包进行。\n'
+      + '如果不是有意切换，请取消并检查作业包选择。仍要继续吗？')) {
+      snapshotPackId.value = packStore.currentId
+      return
+    }
+  }
   await freezeSnapshotIfChosen()
   // 关联后即可用该包的作业纸预览整班（不再要求回作业纸设计页载入）
   classPreviewPackOverride.value = snapshotPackId.value
@@ -611,15 +640,20 @@ function previewWholeClass() {
 /** D168-T13：整班输出的追溯 sidecar（打印/下载时同步产出）。
  *  教师习惯是"打印 PDF 保存"，PDF 本身零元数据；这份 JSON 记录
  *  「哪个包、哪些作业纸、发给哪些学生、谁什么 tag、用了哪些开关」。 */
-function currentPackPadsBound(): Array<{ padId: string; tag: string }> {
-  const out: Array<{ padId: string; tag: string }> = []
-  for (const s of pad.saved) {
-    try {
-      const p = parseTaskpad(JSON.parse(s.json))
-      out.push({ padId: s.id, tag: padInferredTag(p.items, p.target_tag) || '' })
-    } catch { /* 损坏包忽略 */ }
+/** D244：sidecar 必须与实际整班预览使用**同一套**当前包/tag→作业纸解析；
+ *  此前遍历 pad.saved 全库，会把别的作业包的作业纸也写进追溯 JSON。 */
+function currentPackSidecarBinding(): {
+  pads: Array<{ padId: string; tag: string }>
+  padByStudent: Record<string, string>
+} {
+  const { groups } = partitionStudentsByTag(
+    roster.students, classPadJsons(), classPreviewFallbackId.value)
+  const pads = groups.map((g) => ({ padId: String(g.pad.id || ''), tag: g.tag || '' }))
+  const padByStudent: Record<string, string> = {}
+  for (const g of groups) {
+    for (const st of g.students) padByStudent[st.name] = String(g.pad.id || '')
   }
-  return out
+  return { pads, padByStudent }
 }
 
 function makeClassSidecar(purpose: 'print' | 'download'): SheetSidecar | null {
@@ -628,18 +662,13 @@ function makeClassSidecar(purpose: 'print' | 'download'): SheetSidecar | null {
     const pk = packStore.currentId
       ? { id: packStore.currentId, name: String(packStore.current?.name || '') }
       : { id: '', name: '' }
-    const boundPads = currentPackPadsBound()
-    const padByStudent: Record<string, string> = {}
-    for (const st of roster.students) {
-      const hit = boundPads.find((b) => b.tag && b.tag === (st.tag || ''))
-      if (hit) padByStudent[st.name] = hit.padId
-    }
+    const binding = currentPackSidecarBinding()
     return buildSheetSidecar({
       packId: pk.id, packName: pk.name, purpose,
-      pads: boundPads,
+      pads: binding.pads,
       students: roster.students.map((x) => ({
         name: x.name, number: x.number, tag: x.tag })),
-      padByStudent,
+      padByStudent: binding.padByStudent,
       options: {
         includeAnswers: classIncludeAnswers.value,
         includeWatermark: classIncludeWatermark.value,
@@ -1206,13 +1235,19 @@ const nonTranslationRatios = computed(() => roster.ratios.filter((g) => g.tag !=
           <select v-model="snapshotPackId" style="min-width:180px"
                   @change="onSnapshotPackChange">
             <option value="">（不关联，只更新班级名单）</option>
-            <option v-for="p in snapshotPackOptions" :key="p.id" :value="p.id">{{ p.name }}</option>
+            <option v-for="p in snapshotPackOptions" :key="p.id" :value="p.id">
+              {{ p.name }}{{ p.id === packStore.currentId ? '（当前作业纸包）' : '' }}
+            </option>
           </select>
         </label>
         <button v-if="snapshotPackId" class="btn" :disabled="snapshotBusy"
                 title="用当前名单覆盖该包的 roster-tags 快照（会先存历史副本；已批阅的包慎用）"
                 @click="refreshSnapshot">🔄 刷新快照</button>
         <button class="btn" :disabled="exportDisabled" @click="saveToWorkspace" v-if="dirHandle">💾 写回 workspace roster/</button>
+      </p>
+      <p v-if="snapshotPackId && !snapshotPackIsCurrent" class="hint" style="margin:0 0 4px;color:#b45309">
+        ⚠ 当前快照关联包「{{ snapshotPackId }}」不是作业纸设计当前包「{{ packStore.currentId || '（未选择）' }}」。
+        刷新快照前请确认不是误选；默认建议使用当前作业纸包。
       </p>
       <p v-if="snapshotMsg || snapshotBusy" class="hint" style="margin:0 0 4px">
         <span v-if="snapshotBusy">正在冻结快照…</span>
