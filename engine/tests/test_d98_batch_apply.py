@@ -70,3 +70,44 @@ def test_apply_results_writes_evaluations(tmp_path):
 def test_apply_results_missing_file(tmp_path):
     rep = apply_results(tmp_path, tmp_path / "nope.jsonl", evaluated_dir=tmp_path)
     assert rep["ok"] is False and "不存在" in rep["error"]
+
+
+def test_batch_apply_uses_plan_items_and_copy_rules(tmp_path):
+    """D172 回归：batch 回灌必须从 plan 带出逐题 kind/kb，不能把 copy 当 problems。"""
+    ev = tmp_path / "evaluations"
+    tr = tmp_path / "transcripts"; tr.mkdir(parents=True)
+    (tr / "s1.json").write_text(json.dumps({"student": "s1", "_name_match": True}),
+                               encoding="utf-8")
+    plan = {
+        "students": [{"name": "s1", "tag": "copy", "questions": [
+            {"no": "1", "content": "请抄写：42页 勾股定理", "solution": "",
+             "kind": "copy", "kb": "copy", "tag": "copy"},
+        ]}],
+        "questionsByTag": {"copy": [
+            {"no": "1", "content": "请抄写：42页 勾股定理", "solution": "",
+             "kind": "copy", "kb": "copy", "tag": "copy"},
+        ]},
+    }
+    (tmp_path / "plan.json").write_text(json.dumps(plan, ensure_ascii=False),
+                                        encoding="utf-8")
+    analysis = {
+        "question_match": {"status": True, "note": "匹配"},
+        "questions": [{
+            "id": 1, "reasoning": {"status": "brief", "note": "没有推导"},
+            "correct_points": ["与主题一致"], "errors": [
+                {"step": "第2步", "description": "推导不严谨", "evidence": "原文",
+                 "why": "缺少公式", "guidance": "补推导", "confidence": "high"}],
+            "has_diagram": True, "topic_match": "match", "answer_chars": 200,
+        }],
+        "has_signature": True, "summary": "ok", "guidance": "", "strengths": [],
+        "weaknesses": [],
+    }
+    results = tmp_path / "out.jsonl"
+    results.write_text(_output_line("s1", json.dumps(analysis, ensure_ascii=False)) + "\n",
+                       encoding="utf-8")
+    rep = apply_results(tmp_path, results, evaluated_dir=ev, transcripts_dir=tr)
+    out = json.loads((ev / "s1.json").read_text(encoding="utf-8"))
+    assert rep["ok"] and out["total_score"] == 100, out.get("deductions")
+    assert out["per_question_rules"][0]["kind"] == "copy"
+    assert out["per_question_rules"][0]["rules"] == ["topicMatch"]
+    assert "推导不严谨" not in out["feedback_md"]

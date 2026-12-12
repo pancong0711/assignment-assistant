@@ -308,17 +308,19 @@ def apply_results(ws, results_jsonl, *, evaluated_dir, transcripts_dir=None,
     tr_dir = _P(transcripts_dir) if transcripts_dir else None
     # D234：batch 回灌也复用同一份 plan 的提交状态，避免批量通道漏掉补交扣分。
     status_by_name: dict[str, str] = {}
+    plan_data: dict = {}
     try:
         plan_p = _P(evaluated_dir).parent / "plan.json"
         if plan_p.is_file():
-            plan = json.loads(plan_p.read_text(encoding="utf-8")) or {}
-            for st in (plan.get("students") or []):
+            plan_data = json.loads(plan_p.read_text(encoding="utf-8")) or {}
+            for st in (plan_data.get("students") or []):
                 if isinstance(st, dict) and st.get("name"):
                     status_by_name[str(st["name"])] = str(
                         st.get("submissionStatus") or st.get("submitStatus")
                         or st.get("status") or "")
     except Exception:  # noqa: BLE001 —— 状态缺失时照常回灌，不阻断批量通道
         status_by_name = {}
+        plan_data = {}
     written, failed, items = 0, 0, []
     for row in rows:
         student = str(row.get("custom_id") or "").strip()
@@ -344,10 +346,15 @@ def apply_results(ws, results_jsonl, *, evaluated_dir, transcripts_dir=None,
                 except Exception:  # noqa: BLE001
                     pass
         try:
+            # D213：batch 回灌必须带 plan 里的逐题 kind/kb 与规则库，
+            # 否则抄写/翻译题会被回落成 problems（按推导错误严格扣分）。
+            from .flow import _plan_items_for
+            plan_items = (_plan_items_for({"plan": plan_data}, student)
+                          if plan_data else None)
             result = build_result_from_analysis(
                 analysis, student=student, quality=quality,
                 homework_name=homework_name, model=model,
-                name_match=name_match,
+                name_match=name_match, items=plan_items, ws=ws,
                 submission_status=status_by_name.get(student, ""))
             out = write_result(result, _P(evaluated_dir))
             written += 1

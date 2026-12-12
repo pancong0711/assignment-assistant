@@ -85,7 +85,7 @@ def resolve_items(kb_data: dict, task_items: list[dict], kb_dir: Path,
     切换 tag 时（items 里不再有该 tag）自然不再追加 → 合成题不残留。
     """
     from .compose import (SUMMARY_ID, SUMMARY_CONTENT, TRANSLATION_ID,
-                          copy_content, pick_translation, seed_index)
+                          copy_content, pick_translation)
     out: list[tuple] = []
     seq = 0
     seen_ids: set[str] = set()      # 去重：避免手工 + 自动重复
@@ -178,15 +178,58 @@ def resolve_items_with_ids(kb_data: dict, task_items: list[dict], kb_dir: Path,
     教师版 PDF 需要按 qid 读 `effective_solution`（题号 no 不是 id）。
     返回 [(content, img_abspath, tag, no, qid)]；
     `with_kind=True` 时追加第 6 项 `kind`（题库名），供批阅对齐标注每题来源（D216）。
+
+    注意：本函数必须与 `resolve_items` 保持**同源合成口径**。tag 审计依赖这里
+    从 taskpad 解析候选题；若 summary/translation 的自动生成题漏掉或 translation
+    用了错误的 seed，审计就会拿错题面比对（D172 回归）。
     """
     from .compose import (SUMMARY_ID, SUMMARY_CONTENT, TRANSLATION_ID,
-                          copy_content, pick_translation, seed_index)
+                          copy_content, pick_translation)
     out: list[tuple] = []
     seq = 0
     seen_ids: set[str] = set()
-    translation_entries = [e for chs in (kb_data.get("translation") or {}).values() for e in chs]
+    translation_entries = [e for chs in (kb_data.get("translation") or {}).values()
+                           for e in chs]
+    tags_present = {str(s.get("tag", s.get("kb", "")) or "")
+                    for s in (task_items or [])}
 
-    for spec in task_items:
+    def _append(content, img, tag, no, qid, kind):
+        """统一 tuple 形状 + 去重（合成题也走这里，避免 with_kind 下少一项）。"""
+        if with_kind:
+            out.append((content, img, tag, no, qid, kind))
+        else:
+            out.append((content, img, tag, no, qid))
+        if qid:
+            seen_ids.add(str(qid))
+        # 合成题在 items 里没有显式题号：用固定 id 去重，避免多 spec/收口阶段重复追加
+        if kind == "summary":
+            seen_ids.add(SUMMARY_ID)
+        elif kind == "translation":
+            seen_ids.add(TRANSLATION_ID)
+
+    def _append_summary(tag: str):
+        nonlocal seq
+        if SUMMARY_ID in seen_ids:
+            return
+        seq += 1
+        _append(SUMMARY_CONTENT, "", tag or "summary",
+                f"{seq}." if numbering != "id" else SUMMARY_ID,
+                SUMMARY_ID, "summary")
+
+    def _append_translation(tag: str):
+        nonlocal seq
+        if TRANSLATION_ID in seen_ids or not translation_entries:
+            return
+        chosen = pick_translation(translation_entries, int(seed or 0))
+        if chosen is None:
+            return
+        seq += 1
+        _append(str(chosen.get("content") or ""), str(chosen.get("img_path") or ""),
+                tag or "translation",
+                f"{seq}." if numbering != "id" else TRANSLATION_ID,
+                str(chosen.get("id") or TRANSLATION_ID), "translation")
+
+    for spec in (task_items or []):
         kind = spec.get("kb", "problems")
         chap = spec.get("chap")
         ids = spec.get("ids")
@@ -216,24 +259,20 @@ def resolve_items_with_ids(kb_data: dict, task_items: list[dict], kb_dir: Path,
                 content = copy_content(str(e.get("page")), content, qid)
             img = str(e.get("img_path") or "")
             img_abs = str((kb_dir / img).resolve()) if img and not img.startswith("/") else img
-            out.append((content, img_abs, tag, no, qid, kind) if with_kind
-                       else (content, img_abs, tag, no, qid))
-            seen_ids.add(qid)
-        # 合成题（与 resolve_items 同口径）
-        if tag == "summary" and SUMMARY_ID not in seen_ids:
-            seq += 1
-            out.append((SUMMARY_CONTENT, "", tag, f"{seq}." if numbering != "id" else SUMMARY_ID,
-                        SUMMARY_ID))
-            seen_ids.add(SUMMARY_ID)
-    if str(target_tag or "") == "translation" or any(
-            str(i.get("tag") or "") == "translation" for i in task_items):
-        if TRANSLATION_ID not in seen_ids and translation_entries:
-            chosen = pick_translation(translation_entries, seed_index(seed or 0, len(translation_entries)))
-            seq += 1
-            out.append((str(chosen.get("content") or ""), str(chosen.get("img_path") or ""),
-                        "translation", f"{seq}." if numbering != "id" else TRANSLATION_ID,
-                        str(chosen.get("id") or TRANSLATION_ID)))
-            seen_ids.add(TRANSLATION_ID)
+            _append(content, img_abs, tag, no, qid, kind)
+        # D93：与 resolve_items 相同的按 tag 合成规则（summary / translation）
+        if tag == "summary":
+            _append_summary(tag)
+        if tag == "translation" or kind == "translation":
+            _append_translation(tag)
+
+    # D93 统一收口：target_tag 优先，其次 items 出现过的 tag/kb。
+    tgt = str(target_tag or "")
+    eff = tgt if tgt in ("summary", "translation") else ""
+    if eff == "summary" or "summary" in tags_present:
+        _append_summary("summary")
+    if eff == "translation" or "translation" in tags_present:
+        _append_translation("translation")
     return out
 
 

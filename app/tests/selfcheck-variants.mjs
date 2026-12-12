@@ -136,19 +136,21 @@ const item = (tag) => ({ kb: 'problems', chap: 'chap10', ids: ['10-1'], tag })
   assert.equal(bareOut.layout.figure, undefined)
   console.log('5b) D82-C 缺省不写冗余字段 … ok')
 
-  // makeTaskpadId：年月+章节+3位随机；章节归一
-  const id = tp.makeTaskpadId('202610', 'chap04')
-  assert.match(id, /^202610-chap04-\d{3}$/, `id=${id}`)
-  const id2 = tp.makeTaskpadId('202610', '')
-  assert.match(id2, /^202610-q-\d{3}$/, `id=${id2}`)
-  const id3 = tp.makeTaskpadId('202610', 'kb/chap07/')
-  assert.match(id3, /^202610-chap07-\d{3}$/, `id=${id3}`)
-  // 无参 → 当前年月
-  assert.match(tp.makeTaskpadId(), /^\d{6}-q-\d{3}$/)
+  // makeTaskpadId：年月日+章节+3位随机；章节归一
+  const id = tp.makeTaskpadId('20261016', 'chap04')
+  assert.match(id, /^20261016-chap04-\d{3}$/, `id=${id}`)
+  const id2 = tp.makeTaskpadId('20261016', '')
+  assert.match(id2, /^20261016-q-\d{3}$/, `id=${id2}`)
+  const id3 = tp.makeTaskpadId('20261016', 'kb/chap07/')
+  assert.match(id3, /^20261016-chap07-\d{3}$/, `id=${id3}`)
+  // 无参 → 当前年月日
+  assert.match(tp.makeTaskpadId(), /^\d{8}-q-\d{3}$/)
+  // 兼容旧调用：显式 6 位年月仍可用，但默认不再生成
+  assert.match(tp.makeTaskpadId('202610', 'chap04'), /^202610-chap04-\d{3}$/)
   // 章节推断
   assert.equal(tp.chapLabelOfItems([{ chap: 'plants/04-xxx' }, { chap: 'chap09' }]), '04-xxx')
   assert.equal(tp.chapLabelOfItems([]), '')
-  console.log('5c) makeTaskpadId 年月+章节+随机3位 … ok')
+  console.log('5c) makeTaskpadId 年月日+章节+随机3位 … ok')
 }
 
 console.log('selfcheck-variants: 全部通过')

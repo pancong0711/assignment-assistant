@@ -129,3 +129,46 @@ def test_persist_evaluations_reports_error_on_bad_dir(tmp_path: Path):
         tmp_path, {}, {"classId": "c1", "workId": "w1",
                        "classDir": "classes/不存在", "packId": "x"}, {})
     assert rep.get("error") or rep.get("ok") is False
+
+
+# ---------------- D172 回归：抄写题不得因"没有推导过程"被严格扣分 ----------------
+
+def test_copy_brief_reasoning_does_not_deduct_process_penalty(ws):
+    """抄写题只按主题+字数；模型误判 reasoning.status=brief 不能再 −5。"""
+    r = _run(ws, {"topic_match": "match", "answer_chars": 200,
+                  "reasoning": {"status": "brief", "note": "只有抄写，没有推导"}})
+    assert r["total_score"] == 100, r["deductions"]
+    assert r["per_question_rules"][0]["rules"] == ["topicMatch"]
+    assert not any("过程简略" in d for d in r["deductions"])
+
+
+def test_copy_brief_does_not_trigger_all_brief_global_penalty(ws):
+    """全班/整份都是抄写题且被判 brief，也不应触发 ≥80% 的过程简略惩罚。"""
+    analysis = {"student": "x", "questions": [
+        {"id": "1", "kind": "copy", "reasoning": {"status": "brief"},
+         "topic_match": "match", "answer_chars": 200, "errors": [], "has_diagram": True},
+        {"id": "2", "kind": "copy", "reasoning": {"status": "brief"},
+         "topic_match": "match", "answer_chars": 200, "errors": [], "has_diagram": True},
+    ], "has_signature": True}
+    r = E.score_from_analysis(analysis, ws=ws)
+    assert r["total_score"] == 100, r["deductions"]
+    assert r["all_brief"] is False
+
+
+def test_copy_feedback_hides_derivation_errors(ws):
+    """算分不扣逻辑错，批语也不能把逻辑/推导错误作为❌问题展示。"""
+    analysis = {"student": "x", "questions": [{
+        "id": "1", "kind": "copy", "reasoning": {"status": "brief",
+                                                  "note": "没有推导过程"},
+        "correct_points": ["抄写内容与主题一致"], "has_diagram": True,
+        "topic_match": "match", "answer_chars": 200,
+        "errors": [{"step": "第2步", "description": "推导不严谨",
+                    "evidence": "原文", "why": "缺少公式", "guidance": "补推导",
+                    "confidence": "high"}],
+    }], "has_signature": True}
+    r = E.score_from_analysis(analysis, ws=ws)
+    md = E.build_feedback_md(r, "学生甲", "第1次作业", analysis=analysis)
+    assert "推导不严谨" not in md
+    assert "没有推导过程" not in md
+    assert "不评价推导、计算与逻辑" in md
+    assert r["total_score"] == 100

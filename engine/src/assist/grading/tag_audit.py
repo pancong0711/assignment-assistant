@@ -284,6 +284,24 @@ def best_assignment(student_stems: list[str], paper_stems: list[str],
 
 # ---------------- 面向流程的入口 ----------------
 
+def _pad_seed(pad: dict) -> int:
+    """taskpad 的 translation 随机种子。
+
+    正式字段是 `random_seed`（D93/D161，PWA 与引擎出卷都读它）；历史数据/测试里
+    可能叫 `seed`。审计必须用**与出卷完全相同的 seed**，否则翻译题会抽成另一道，
+    拿错题面做比对必然失准。
+    """
+    for key in ("random_seed", "seed"):
+        v = (pad or {}).get(key)
+        if v is None or v == "":
+            continue
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
 def papers_from_taskpads(ws, taskpads: list[dict]) -> list[dict]:
     """**taskpad 原样 → 作业纸题目**（从题库 `kb/` 解析题干）。
 
@@ -292,9 +310,15 @@ def papers_from_taskpads(ws, taskpads: list[dict]) -> list[dict]:
     「questions」传进来，读 `content` 永远拿不到 → 每张纸都是空题 → 审计全班
     `unknown`。题干只在题库里，必须经 `paper.task.resolve_items_with_ids` 展开。
 
-    返回 [{padId, tag, questions:[{no, qid, stem}]}]
+    **自动生成题也必须进候选题**：summary/translation 不是 items 里的题号，而是
+    展开时按 tag 合成（summary 固定模板；translation 按 `random_seed` 从题库抽）。
+    这里复用与出卷同源的合成逻辑，并把 `synthetic` 标出来，避免审计只比对显式
+    勾选题、漏掉学生卷面上实际印着的合成题。
+
+    返回 [{padId, tag, questions:[{no, qid, stem, kb, synthetic}]}]
     """
     from ..files.kb_io import read_kb
+    from ..paper.compose import SUMMARY_ID, TRANSLATION_ID
     from ..paper.task import resolve_items_with_ids
     kb_dir = Path(ws) / "kb"
     try:
@@ -308,12 +332,19 @@ def papers_from_taskpads(ws, taskpads: list[dict]) -> list[dict]:
             continue
         items = pad.get("items")
         if not isinstance(items, list):
-            continue
+            # 合成题（如 target_tag=summary/translation）不依赖 items，不能因缺字段跳过
+            items = []
         tag = str(pad.get("target_tag") or "")
+        if not tag:
+            # 旧 taskpad 可能只靠 items 的唯一 tag 绑定；取唯一值用于候选纸 tag
+            tags = {str(it.get("tag") or "").strip() for it in items
+                    if isinstance(it, dict) and str(it.get("tag") or "").strip()}
+            if len(tags) == 1:
+                tag = next(iter(tags))
         try:
             rows = resolve_items_with_ids(kb_data, items, kb_dir,
                                           numbering=str(pad.get("numbering") or "auto"),
-                                          seed=pad.get("seed"),
+                                          seed=_pad_seed(pad),
                                           target_tag=tag, with_kind=True)
         except Exception as exc:  # noqa: BLE001 —— 单张失败不影响其余
             logger.warning(f"[tag-audit] 解析作业纸 {pad.get('id')!r} 失败：{str(exc)[:120]}")
@@ -323,7 +354,9 @@ def papers_from_taskpads(ws, taskpads: list[dict]) -> list[dict]:
             content, _img, _tag, no, qid = row[:5]
             kind = str(row[5]) if len(row) > 5 else ""
             qs.append({"no": str(no or ""), "qid": str(qid or ""),
-                       "stem": str(content or ""), "kb": kind})
+                       "stem": str(content or ""), "kb": kind,
+                       "synthetic": (kind in (SUMMARY_ID, TRANSLATION_ID)
+                                     or str(qid or "") in (SUMMARY_ID, TRANSLATION_ID))})
         out.append({"padId": str(pad.get("id") or ""), "tag": tag, "questions": qs})
     return out
 
@@ -345,9 +378,12 @@ def papers_of(pads: list[dict]) -> list[dict]:
         for i, q in enumerate(p.get("questions") or [], start=1):
             if not isinstance(q, dict):
                 continue
+            qid = str(q.get("qid") or "")
             qs.append({"no": str(q.get("no") or i),
-                       "qid": str(q.get("qid") or ""),
-                       "stem": str(q.get("stem") or q.get("content") or "")})
+                       "qid": qid,
+                       "stem": str(q.get("stem") or q.get("content") or ""),
+                       "kb": str(q.get("kb") or ""),
+                       "synthetic": bool(q.get("synthetic")) or qid in ("summary", "translation")})
         out.append({"padId": str(p.get("padId") or p.get("id") or ""),
                     "tag": str(p.get("tag") or ""),
                     "questions": qs})

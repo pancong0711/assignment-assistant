@@ -466,8 +466,15 @@ def _q_deduction(q: dict, t: dict, g: dict) -> tuple[float, list[str], list[str]
 
     # 通用：过程简略（全局 briefProcessDeduct）。**由 Python 统一扣**，
     # 不信模型自报的 deduct（否则规则卡改数值对模型无效）。
+    #
+    # D172 修复：抄写(topicMatch) / 翻译(translation) 的评阅范式**不评价推导逻辑**，
+    # 模型即便把 reasoning.status 判成 brief，也不能再扣"过程简略"。
+    # 否则会出现：抄写题明明只按主题+字数评，却因"没有推导过程"被额外 −5。
     brief = float(g.get("briefProcessDeduct") or 0)
-    if str((q.get("reasoning") or {}).get("status") or "") == "brief" and brief > 0:
+    _brief_applicable = mode not in ("topicMatch", "translation")
+    if (_brief_applicable
+            and str((q.get("reasoning") or {}).get("status") or "") == "brief"
+            and brief > 0):
         pts += brief
         steps.append(f"过程简略缺关键步骤 −{brief:g}")
 
@@ -712,6 +719,9 @@ def score_from_analysis(analysis: dict, quality: dict | None = None,
     per_q_rule: list[dict] = []
     q_list = [q for q in (analysis.get("questions") or []) if isinstance(q, dict)]
     brief_n = 0
+    # 只有适用"过程简略"规则的题型才进入分母；copy/translation 不应因
+    # ≥80% 被判 brief 而触发全班性额外扣分。
+    brief_eligible_n = 0
 
     per_question_raw: list[float] = []
     for q in q_list:
@@ -729,8 +739,11 @@ def score_from_analysis(analysis: dict, quality: dict | None = None,
             q = {**q, "question_text": str(it.get("content"))}
         if it.get("kind") and not q.get("kind"):
             q["kind"] = it.get("kind")
-        if str((q.get("reasoning") or {}).get("status") or "") == "brief":
-            brief_n += 1
+        _mode = str(t.get("mode") or "errorCount")
+        if _mode not in ("topicMatch", "translation"):
+            brief_eligible_n += 1
+            if str((q.get("reasoning") or {}).get("status") or "") == "brief":
+                brief_n += 1
         d, steps, rules = _q_deduction(q, t, g)
         per_question_raw.append(d)
         if d > 0:
@@ -742,7 +755,7 @@ def score_from_analysis(analysis: dict, quality: dict | None = None,
 
     # 全局惩戒：≥80% 题目"过程简略" → 总分一次性 −5
     ratio = float(g.get("allBriefRatio") or 0.8)
-    all_brief = bool(q_list) and (brief_n / len(q_list)) >= ratio
+    all_brief = brief_eligible_n > 0 and (brief_n / brief_eligible_n) >= ratio
     all_brief_deduct = 0.0
     if all_brief:
         all_brief_deduct = float(g.get("allBriefDeduct") or 0)
@@ -876,18 +889,31 @@ def build_feedback_md(result: dict, student_name: str = "学生",
         lines.append(f"**平台状态：** {str(_sub.get('status')).strip()}")
     for d in result.get("deductions", []):
         lines.append(f"- {_as_text(d)}")
+    # 逐题题型以**算分结果**为准（模型不一定输出 kind，旧 plan 也可能没有），
+    # 避免 copy 题被模型自报成 problems 后又把"推导问题"展示给学生。
+    kind_by_id = {str(r.get("id")): str(r.get("kind") or "")
+                  for r in (result.get("per_question_rules") or [])
+                  if isinstance(r, dict)}
     low_items: list[str] = []
     for q in (analysis or result.get("analysis", {})).get("questions", []):
         if not isinstance(q, dict):
             continue
+        qkind = kind_by_id.get(str(q.get("id"))) or str(q.get("kind") or "")
+        is_copy = qkind == "copy"
         lines += ["", f"### 第 {q.get('id', '?')} 题"]
-        rn = (q.get("reasoning") or {}).get("note", "")
-        if rn:
-            lines.append(f"**思路：**{_as_text(rn)}")
+        if is_copy:
+            # 抄写题只按主题一致 + 字数评阅，不向学生展示逻辑/推导/公式正确性等
+            # 模型附带意见——这些意见既不计分，也会让批阅显得"仍然很严格"。
+            lines.append("- 抄写题按「内容与主题是否相符 + 字数是否充足」评阅，"
+                         "不评价推导、计算与逻辑。")
+        else:
+            rn = (q.get("reasoning") or {}).get("note", "")
+            if rn:
+                lines.append(f"**思路：**{_as_text(rn)}")
         # 做对之处
         for cp in q.get("correct_points") or []:
             lines.append(f"- ✅ **做对：**{_as_text(cp)}")
-        errors = q.get("errors") or []
+        errors = [] if is_copy else (q.get("errors") or [])
         for e in errors:
             if not isinstance(e, dict):
                 continue
@@ -908,7 +934,7 @@ def build_feedback_md(result: dict, student_name: str = "学生",
                 lines.append(f"  - **想一想：**{_as_text(e['guidance'])}")
         # D176：只有**该题型/题干**需要示意图时才提示；翻译/抄写等不要求画图，
         # 即便模型把 has_diagram 判成 false 也不该给学生"缺图"提示。
-        if not q.get("has_diagram", True) and str(q.get("kind") or "") in ("qa", "summary", "problems"):
+        if not q.get("has_diagram", True) and qkind in ("qa", "summary", "problems"):
             lines.append("- 提示：缺少示意图，请补上。")
     _thin = result.get("thin_questions") or []
     if _thin:
@@ -948,7 +974,7 @@ def _answer_text_of(t_data: dict, qid) -> str:
 
 def _enrich_questions(analysis: dict, items: "list[dict] | None", t_data: dict) -> None:
     """就地补 `question_text` / `answer_text` / `kind`（供按题型计分）。"""
-    from .rules import normalize_kind
+    from .rules import resolve_item_kind
     item_by_no: dict[str, dict] = {}
     for it in (items or []):
         for k in (str(it.get("序号") or ""), str(it.get("no") or ""),
@@ -962,8 +988,10 @@ def _enrich_questions(analysis: dict, items: "list[dict] | None", t_data: dict) 
         it = item_by_no.get(str(qid)) or {}
         if not q.get("question_text"):
             q["question_text"] = str(it.get("content") or "")
-        if not q.get("kind"):
-            q["kind"] = normalize_kind(it.get("kind") or it.get("kb") or "problems")
+        # D213：与提示词/算分共用同一口径（item.kind > kb > tag > 模型自报）。
+        # 不能只看 item.kind/kb：旧 plan 可能只有作业纸 tag（copyonly≈copy），
+        # 否则报告会误以为 copy 题是 problems。
+        q["kind"] = resolve_item_kind(it, q)[0]
         if not q.get("answer_text"):
             txt = _answer_text_of(t_data, qid)
             if txt:

@@ -104,3 +104,39 @@ def test_translation_by_target_tag_only_empty_items(tmp_path):
     entries = [{"id": "translation", "content": "翻译X", "img_path": None}]
     items = resolve_items(_kb(entries), [], tmp_path, "auto", seed=1, target_tag="translation")
     assert any(c == "翻译X" for c, *_ in items)
+
+
+# ---- D172 回归：tag 审计依赖 resolve_items_with_ids，必须与出卷同源 ----
+
+def test_with_ids_summary_by_target_tag_only_empty_items(tmp_path):
+    from assist.paper.task import resolve_items_with_ids
+    rows = resolve_items_with_ids(_kb(), [], tmp_path, "auto", seed=1,
+                                  target_tag="summary", with_kind=True)
+    assert len(rows) == 1
+    assert rows[0][0] == SUMMARY_CONTENT
+    assert rows[0][4] == "summary"
+    assert len(rows[0]) == 6 and rows[0][5] == "summary"
+
+
+def test_with_ids_translation_uses_same_seed_and_content_as_outgoing_paper(tmp_path):
+    from assist.paper.task import resolve_items_with_ids
+    entries = [{"id": f"translation-{i:02d}", "content": f"翻译{i}",
+                "img_path": None} for i in range(5)]
+    spec = [{"kb": "problems", "chap": "chap10", "ids": ["c1"],
+             "tag": "translation"}]
+    plain = resolve_items(_kb(entries), spec, tmp_path, "auto", seed=2)
+    with_ids = resolve_items_with_ids(_kb(entries), spec, tmp_path, "auto", seed=2,
+                                      with_kind=True)
+    plain_generated = [c for c, *_ in plain if c.startswith("翻译")]
+    id_generated = [r for r in with_ids if str(r[0]).startswith("翻译")]
+    assert plain_generated == [r[0] for r in id_generated]
+    assert id_generated and id_generated[0][5] == "translation"
+
+
+def test_with_ids_translation_kind_trigger_without_tag(tmp_path):
+    """items 只有 kb=translation、没写 tag 时也要生成（与 resolve_items 对齐）。"""
+    from assist.paper.task import resolve_items_with_ids
+    entries = [{"id": "translation-01", "content": "翻译X", "img_path": None}]
+    rows = resolve_items_with_ids(_kb(entries), [{"kb": "translation", "chap": "", "ids": []}],
+                                  tmp_path, "auto", seed=1, with_kind=True)
+    assert [r[0] for r in rows] == ["翻译X"]

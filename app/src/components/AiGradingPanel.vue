@@ -612,8 +612,14 @@ function auditTaskpads() {
   for (const p of list) {
     let tp: any = null
     try { tp = JSON.parse((p as any).json || '') } catch { tp = null }
-    if (!tp || !Array.isArray(tp.items) || !tp.items.length) continue
-    out.push({ ...tp, id: String((p as any).id || tp.id || '') })
+    if (!tp) continue
+    // 不能要求 items 非空：summary/translation 的题是展开时自动合成的，
+    // 合法 taskpad 可以只有 target_tag 而没有手动勾选题。传给引擎后由
+    // resolve_items_with_ids 补齐合成题（否则审计会漏掉这道题）。
+    const items = Array.isArray(tp.items) ? tp.items : []
+    const tgt = String(tp.target_tag || '')
+    if (!items.length && !['summary', 'translation'].includes(tgt)) continue
+    out.push({ ...tp, items, id: String((p as any).id || tp.id || '') })
   }
   return out
 }

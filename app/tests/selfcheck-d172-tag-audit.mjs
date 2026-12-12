@@ -105,6 +105,24 @@ if (!/def papers_from_taskpads/.test(tagAudit)) {
 if (/qs\.push\(\{[^}]*content: String\(it\.content/.test(panel)) {
   errors.push('前端仍在从 taskpad.items 读 content（taskpad 没有该字段）')
 }
+// 6c) summary/translation 是展开时合成的题，不能因 items 为空被前端过滤；
+//     引擎必须用 random_seed（不是 legacy seed）抽同一道翻译题并标记 synthetic。
+if (/!Array\.isArray\(tp\.items\) \|\| !tp\.items\.length\) continue/.test(panel)) {
+  errors.push('auditTaskpads 不能跳过 items 为空的 summary/translation taskpad')
+}
+if (!/target_tag[\s\S]{0,120}summary[\s\S]{0,120}translation/.test(panel)) {
+  errors.push('auditTaskpads 必须保留仅有 target_tag 的合成题 taskpad')
+}
+const taskPy = readFileSync(join(repoRoot, 'engine/src/assist/paper/task.py'), 'utf8')
+if (!/random_seed[\s\S]{0,80}seed/.test(tagAudit) || !/def _pad_seed/.test(tagAudit)) {
+  errors.push('tag_audit 必须读取 taskpad.random_seed（translation 抽题与出卷同源）')
+}
+if (!/synthetic/.test(tagAudit)) {
+  errors.push('tag_audit 候选题必须标记 synthetic 自动生成题')
+}
+if (!/tag == "summary"|eff == "summary"/.test(taskPy) || !/tag == "translation"|kind == "translation"/.test(taskPy)) {
+  errors.push('resolve_items_with_ids 必须与出卷同源生成 summary/translation 题')
+}
 
 // 7) 审计不调模型
 if (/LLMClient|import.*\bllm\b\s*$/.test(tagAudit.replace(/from \. import.*/g, ''))) {

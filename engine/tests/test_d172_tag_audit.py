@@ -880,3 +880,105 @@ def test_undo_student_without_history_errors(ws):
     _snap(ws)
     rep = T.undo_student_tag(ws, class_dir=CLASS, pack_id=PACK, name="张三")
     assert rep["ok"] is False and "没有任何 tag 变更记录" in rep["error"]
+
+
+# ---------------- 自动生成题：summary / translation 必须进入审计候选 ----------------
+# 教师实测漏洞：summary 勾选时自动加固定总结题；translation 勾选时按 random_seed
+# 从 translation.xlsx 随机抽一道。它们不在 taskpad.items[] 里，若审计只展开
+# 显式题号，就会漏掉学生卷面上的真实题目。
+
+def _write_translation_kb(ws: Path, rows: list[tuple[str, str, str, str]]) -> None:
+    from openpyxl import Workbook
+    kb = ws / "kb"
+    kb.mkdir(parents=True, exist_ok=True)
+    wb = Workbook()
+    sh = wb.active
+    sh.append(["名言", "作者", "出处", "年份"])
+    for r in rows:
+        sh.append(list(r))
+    wb.save(kb / "translation.xlsx")
+
+
+def _auto_transcript(stems: list[str]) -> dict:
+    return {"items": [{"no": str(i + 1), "printed_question": s,
+                       "answer": "解：略", "diagrams": []}
+                      for i, s in enumerate(stems)]}
+
+
+def test_taskpads_include_auto_summary_without_manual_items(tmp_path):
+    ws = tmp_path
+    pad = {"id": "pd-summary", "target_tag": "summary", "numbering": "auto",
+           "items": [], "random_seed": 123}
+    papers = T.papers_from_taskpads(ws, [pad])
+    assert len(papers) == 1
+    qs = papers[0]["questions"]
+    assert len(qs) == 1
+    assert qs[0]["qid"] == "summary"
+    assert qs[0]["synthetic"] is True
+    assert "请总结课堂内容" in qs[0]["stem"]
+
+    row = T.audit_student(_auto_transcript([qs[0]["stem"]]), papers,
+                          roster_tag="summary")
+    assert row["auditTag"] == "summary"
+    assert row["verdict"] == "match"
+    assert row["pairs"][0]["best"]["tag"] == "summary"
+
+
+def test_taskpads_translation_uses_random_seed_not_legacy_seed(tmp_path):
+    from assist.files.kb_io import read_kb
+    from assist.paper.compose import pick_translation
+    ws = tmp_path
+    rows = [("A 名言", "作者甲", "书甲", "2001"),
+            ("B 名言", "作者乙", "书乙", "2002"),
+            ("C 名言", "作者丙", "书丙", "2003"),
+            ("D 名言", "作者丁", "书丁", "2004")]
+    _write_translation_kb(ws, rows)
+    entries = [e for chs in read_kb(ws / "kb")["translation"].values() for e in chs]
+    seed = 2
+    expected = pick_translation(entries, seed)
+    assert expected is not None
+
+    pad = {"id": "pd-trans", "target_tag": "translation", "numbering": "auto",
+           "items": [], "random_seed": seed}
+    papers = T.papers_from_taskpads(ws, [pad])
+    qs = papers[0]["questions"]
+    assert len(qs) == 1
+    assert qs[0]["qid"].startswith("translation-")
+    assert qs[0]["synthetic"] is True
+    assert qs[0]["stem"] == expected["content"], (
+        "审计必须用 taskpad.random_seed 抽与出卷相同的翻译题；"
+        "只用 legacy pad.seed/0 会拿错题面")
+    # 如果错误地回落到 seed=0，抽到的应是同一题库的另一道（除非恰好同 index）
+    wrong = pick_translation(entries, 0)
+    assert wrong is not None and wrong["content"] != expected["content"]
+
+
+def test_auto_generated_summary_and_translation_are_audited_together(tmp_path):
+    ws = tmp_path
+    _write_translation_kb(ws, [
+        ("实践是检验真理的唯一标准。", "马克思", "马克思恩格斯选集", "1845"),
+        ("知识就是力量。", "培根", "随笔", "1597"),
+    ])
+    pads = [
+        {"id": "pd-summary", "target_tag": "summary", "numbering": "auto",
+         "items": [], "random_seed": 7},
+        {"id": "pd-trans", "target_tag": "translation", "numbering": "auto",
+         "items": [], "random_seed": 3},
+    ]
+    papers = T.papers_from_taskpads(ws, pads)
+    by_tag = {p["tag"]: p for p in papers}
+    assert set(by_tag) == {"summary", "translation"}
+    assert by_tag["summary"]["questions"][0]["synthetic"] is True
+    assert by_tag["translation"]["questions"][0]["synthetic"] is True
+
+    for tag in ("summary", "translation"):
+        stem = by_tag[tag]["questions"][0]["stem"]
+        row = T.audit_student(_auto_transcript([stem]), papers, roster_tag=tag)
+        assert row["auditTag"] == tag, f"{tag} 自动生成题未参与比对：{row['reason']}"
+        assert row["verdict"] == "match"
+
+    # 逐题详情里也要能看到合成题（教师可核对为什么判成该 tag）
+    row = T.audit_student(
+        _auto_transcript([by_tag["translation"]["questions"][0]["stem"]]),
+        papers, roster_tag="translation")
+    assert any("请翻译以下内容" in p["studentStem"] for p in row["pairs"])

@@ -251,7 +251,7 @@ export const useTaskpadStore = defineStore('taskpad', {
       this.current = pad
       return pad
     },
-    /** D82：生成新的作业纸 id（年月+章节+随机3位）；章节取当前选题的首个分组。 */
+    /** D82：生成新的作业纸 id（年月日+章节+随机3位）；章节取当前选题的首个分组。 */
     renewId() {
       this.current.id = makeTaskpadId(undefined, chapLabelOfItems(this.current.items))
     },

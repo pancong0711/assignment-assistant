@@ -183,17 +183,20 @@ export function chapLabelOfItems(items?: Array<{ chap?: string }>): string {
 }
 
 /**
- * 作业纸 id：`<年月>-<章节>-<随机3位>`（如 `202610-chap04-321`），意义明确且可读。
- * - yearMonth 缺省取当前本地年月（YYYYMM）；显式传入旧 term（含 `-`/`S`）时忽略并回退。
+ * 作业纸 id：`<年月日>-<章节>-<随机3位>`（如 `20261016-chap04-321`），意义明确且可读。
+ * - datePrefix 缺省取当前本地日期（YYYYMMDD）；显式传 8 位日期时使用该值。
+ * - 兼容历史 6 位 `YYYYMM` 前缀（旧数据/旧调用方），但**默认不再生成**年月格式。
  * - chap 缺省 `q`（未选题时的占位），见 chapLabelOfItems。
  */
-export function makeTaskpadId(yearMonth?: string, chap?: string): string {
+export function makeTaskpadId(datePrefix?: string, chap?: string): string {
   const now = new Date()
-  const ym = /^\d{6}$/.test(yearMonth ?? '')
-    ? (yearMonth as string)
-    : `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
+  const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
+    + `${String(now.getDate()).padStart(2, '0')}`
+  const prefix = /^\d{8}$/.test(datePrefix ?? '') || /^\d{6}$/.test(datePrefix ?? '')
+    ? (datePrefix as string)
+    : ymd
   const c = normalizeChapLabel(chap) || 'q'
-  return `${ym}-${c}-${rand3()}`
+  return `${prefix}-${c}-${rand3()}`
 }
 
 /** D161：生成翻译题随机种子（时间戳；2^31 内，与引擎 seedIndex 同量级）。 */
