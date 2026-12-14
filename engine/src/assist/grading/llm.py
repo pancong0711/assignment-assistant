@@ -50,6 +50,16 @@ class LLMAPIError(RuntimeError):
     """LLM 请求失败（阈值/限流/网络），错误文本已脱敏（不含 key）。"""
 
 
+class LLMEmptyResponseError(LLMAPIError):
+    """provider 返回 HTTP 200，但 assistant content 为空。
+
+    常见于：模型不支持图片输入、响应格式参数被 provider 静默丢弃、
+    推理型模型把 token 全花在 reasoning_content 上，或触发内容过滤。
+    单独成类，方便转写等调用方把"空响应"和普通 JSON 语法错误区分开，
+    并据此降级 response_format / 给出可操作提示。
+    """
+
+
 def load_llm_settings(ws: Path) -> dict:
     """从 workspace settings.local.json 读 llm 段；key 绝不放进日志。"""
     fn = ws / "settings.local.json"
@@ -527,11 +537,47 @@ class LLMClient:
         return [c for c in (calls or []) if isinstance(c, dict)]
 
     def extract_text(self, data: dict) -> str:
+        """取 assistant 文本；空 content 必须报可诊断错误，不能返回空串。
+
+        空串进入 `json.loads("")` 只会得到
+        `Expecting value: line 1 column 1 (char 0)`，教师完全看不出是
+        provider/模型没有返回内容。这里保留 finish_reason 与 reasoning 长度
+        等最小诊断信息（不落完整学生原文）。
+        """
         try:
-            return data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError) as e:
+            choice = data["choices"][0]
+            msg = choice["message"]
+        except (KeyError, IndexError, TypeError) as e:
             raise LLMAPIError(f"LLM 响应格式异常: {e}；响应片段: "
                               f"{json.dumps(data, ensure_ascii=False)[:300]}") from e
+
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            # 少数 OpenAI 兼容端点把 content 返回为 [{type:text,text:...}]
+            text = "".join(
+                str(part.get("text") or "")
+                for part in content if isinstance(part, dict))
+        elif content is None:
+            text = ""
+        else:
+            text = str(content)
+
+        if not text.strip():
+            finish = choice.get("finish_reason")
+            reasoning = msg.get("reasoning_content") if isinstance(msg, dict) else None
+            detail = f"finish_reason={finish!r}"
+            if isinstance(reasoning, str) and reasoning.strip():
+                detail += f"；reasoning_content={len(reasoning)} 字"
+            raise LLMEmptyResponseError(
+                "LLM 返回空内容（HTTP 200，但 assistant content 为空；"
+                + detail
+                + "）。请检查：① 转写模型是否支持图片输入；"
+                  "② provider 是否支持当前 response_format（可尝试降级）；"
+                  "③ 推理型模型是否因输出/思考 token 上限而未产出最终 JSON。"
+            )
+        return text
 
     # ---- convenience ---------------------------------------------------
     def chat(self, system_prompt: str, user_text: str, model: str | None = None,

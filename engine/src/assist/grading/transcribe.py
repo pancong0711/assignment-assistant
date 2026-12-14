@@ -29,6 +29,19 @@ TRANSCRIBE_USER_TEXT = ("请把这份物理作业图片转录为结构化 JSON�
 # 转录解析重试（迁移旧 transcriber 的 5 次尝试逻辑，收敛为 3 次即可）
 _TRANSCRIBE_ATTEMPTS = 3
 
+_EMPTY_RESPONSE_HINT = (
+    "模型返回空内容（HTTP 200，但 assistant content 为空，无法解析 JSON）。"
+    "请检查：① 转写模型是否支持图片输入；② provider 是否支持当前 response_format；"
+    "③ 推理型模型是否因输出/思考 token 上限而未产出最终 JSON。"
+)
+
+
+def _format_parse_failure(exc: json.JSONDecodeError) -> str:
+    """把 JSONDecodeError 收敛成教师可读、且不含学生原文的错误。"""
+    return (f"模型返回内容不是合法 JSON（{exc.msg}，"
+            f"line {exc.lineno} column {exc.colno}）；"
+            "本地修复与格式降级均已尝试，请检查模型输出质量/是否被截断后重试")
+
 
 # D148：模型经常把 LaTeX 直接写进 JSON 字符串（`"\frac{1}{2}"`）。
 # 问题在于 `\f` `\t` `\b` `\n` `\r` 恰好都是**合法 JSON 转义**，
@@ -672,6 +685,10 @@ def transcribe_student(client: LLMClient, images: list[Path], student: str,
                 model=model, temperature=0.1, step="transcription",
                 response_format=_formats[min(_fi, len(_formats) - 1)],
             )
+            if not str(raw or "").strip():
+                # 不能让空串直接进入 json.loads —— 那只会留下无法定位的
+                # 「Expecting value: line 1 column 1 (char 0)」。
+                raise RuntimeError(_EMPTY_RESPONSE_HINT)
             data = parse_llm_json(raw)
             # D160：结构校验——不合格就当失败，换下一档重试（不写半成品）
             errs = validate_transcription(data)
@@ -679,13 +696,18 @@ def transcribe_student(client: LLMClient, images: list[Path], student: str,
                 raise RuntimeError("转写结构不合格：" + "；".join(errs[:4]))
             break
         except Exception as e:  # noqa: BLE001 —— 沿用旧版"转录失败重试再判断"语义
-            last_err = e
+            last_err = (RuntimeError(_format_parse_failure(e))
+                        if isinstance(e, json.JSONDecodeError) else e)
             msg = str(e).lower()
-            # provider 不支持该 response_format → 降一档（不要在同一档反复重试）
-            if _fi < len(_formats) - 1 and ("schema" in msg or "response_format" in msg
-                                            or "unsupported" in msg or "400" in msg):
+            # provider 不支持该 response_format，或返回了空内容/坏 JSON → 降一档。
+            # 空响应经常是 provider 静默忽略 json_schema 的表现；继续在同一档
+            # 重试只会得到同样的空串，必须换输出格式才能自愈。
+            _bad_output = isinstance(e, json.JSONDecodeError) or "空内容" in msg
+            _format_unsupported = ("schema" in msg or "response_format" in msg
+                                   or "unsupported" in msg or "400" in msg)
+            if _fi < len(_formats) - 1 and (_bad_output or _format_unsupported):
                 _fi += 1
-                logger.warning(f"转录[{student}] 不支持当前输出格式，降级到第 {_fi + 1} 档：{e}")
+                logger.warning(f"转录[{student}] 输出为空或格式不兼容，降级到第 {_fi + 1} 档：{e}")
             if attempt < _TRANSCRIBE_ATTEMPTS - 1:
                 logger.warning(f"转录[{student}] 第{attempt+1}次尝试失败: {e}")
                 time.sleep(1)

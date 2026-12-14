@@ -1180,6 +1180,33 @@ async function saveStage(stage: 'transcription' | 'evaluation') {
   msg.value = rep?.ok ? `已保存「${stage}」：${p} / ${stModel.value[stage] || '（未填模型）'}` : `保存失败：${rep?.error || ''}`
   await loadConfig()
 }
+/** 从当前段的 provider 候选模型中删除一个名字。
+ *  候选列表由 provider 共享（转写/评阅两段共用），因此两段都要提供删除入口；
+ *  删除候选不会擅自改动已保存的段配置，若删的是当前段正在用的模型会提示重新保存。 */
+async function forgetStageModel(stage: 'transcription' | 'evaluation', model: string) {
+  const provider = stProvider.value[stage]
+  const name = String(model || '').trim()
+  if (!provider || !name) return
+  const active = String(stModel.value[stage] || '').trim() === name
+  if (!window.confirm(`从 provider「${provider}」的候选模型删除「${name}」？\n\n`
+    + '该候选列表由转写段和评阅段共享。删除候选不会自动修改已保存的段配置'
+    + (active ? `；当前${stageName(stage)}仍在使用它，删除后请重新选择模型并点「保存」。` : '。'))) return
+  const rep = await postLlmProvider(props.engineAddr, props.token,
+    { action: 'set', name: provider, forget_model: name })
+  if (rep?.ok) {
+    await loadConfig()
+    // loadConfig 会从已保存的段配置回填旧模型；当前段若正用它，切到自定义输入，
+    // 让教师看到实际已保存值，并明确提示重新保存。
+    if (active) {
+      stModel.value = { ...stModel.value, [stage]: name }
+      stCustom.value = { ...stCustom.value, [stage]: true }
+    }
+    msg.value = `已从 provider「${provider}」删除候选模型「${name}」`
+      + (active ? `；${stageName(stage)}仍保存为「${name}」，请重新选择后保存。` : '')
+  } else {
+    msg.value = `删除候选模型失败：${rep?.error || ''}`
+  }
+}
 function stopPoll() { if (pollTimer !== undefined) { window.clearTimeout(pollTimer); pollTimer = undefined } }
 /** D125：分步批阅 —— steps 为空 = 完整流程（transcribe,evaluate,report）。 */
 async function startAi(steps?: string[]) {
@@ -2043,6 +2070,9 @@ onMounted(async () => {
         </template>
         <input v-else v-model="stModel[s]" placeholder="模型名（填写即记录）" style="width:200px" />
         <button class="btn small" @click="stCustom[s] = !stCustom[s]" :title="modelsForStage(s).length ? '切换自定义/下拉' : '该 provider 暂无候选'">{{ stCustom[s] ? '用下拉' : '自定义' }}</button>
+        <button v-if="stModel[s] && modelsForStage(s).includes(stModel[s])" class="btn small"
+                style="color:#b91c1c" title="从该 provider 的候选模型中删除当前模型（两段共享候选列表）"
+                @click="forgetStageModel(s as 'transcription' | 'evaluation', stModel[s])">✕ 删除候选</button>
         <label v-if="s === 'evaluation'" class="field"><input type="checkbox" v-model="stBatch" /> 走 batch</label>
         <button class="btn" @click="saveStage(s as 'transcription' | 'evaluation')">保存</button>
       </div>

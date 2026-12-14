@@ -822,15 +822,24 @@ def run_task(task_path: Path, ws: Path, images_dir: Path | None = None,
     # 根因就是这里：`plan` 缺 classId/workId 时整段被跳过，或写失败只 warning，
     # 于是 evaluations/*.json 有产物、草稿库却没有 → PWA 状态判定（要求 ai.comment+ai.score）
     # 永远停在「已转写」。
-    draft_rep = _persist_evaluations_to_drafts(ws, task, plan, ctx)
-    # 只在**真的出错**时记 fail；"没有 plan"（CLI 直接跑）属正常路径，不写 journal
-    if draft_rep.get("error") or (draft_rep.get("skipped") and plan):
-        journal_append(journal, {
-            "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "run_id": run_id,
-            "step": "drafts", "status": "fail",
-            "error": str(draft_rep.get("error") or draft_rep.get("skipped"))[:300]})
-        logger.error(f"[草稿] 未写入本地批阅草稿：{draft_rep.get('error') or draft_rep.get('skipped')}"
-                     f"（这会导致 PWA 逐生审核看不到 AI 批语）")
+    #
+    # 但只有**本次执行了 evaluate** 才存在"评阅草稿"要写。仅转写时 evaluations/
+    # 本来就不存在，旧逻辑仍无条件调用，导致转写成功后误报
+    # 「无评阅产物 …/evaluations」——这不是落草稿失败，而是把另一个步骤的产物
+    # 当成了本次必须存在的输入。
+    draft_rep = {}
+    if "evaluate" in to_run:
+        draft_rep = _persist_evaluations_to_drafts(ws, task, plan, ctx)
+        # 只在**真的出错**时记 fail；"没有 plan"（CLI 直接跑）属正常路径，不写 journal
+        if draft_rep.get("error") or (draft_rep.get("skipped") and plan):
+            journal_append(journal, {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "run_id": run_id,
+                "step": "drafts", "status": "fail",
+                "error": str(draft_rep.get("error") or draft_rep.get("skipped"))[:300]})
+            logger.error(f"[草稿] 未写入本地批阅草稿：{draft_rep.get('error') or draft_rep.get('skipped')}"
+                         f"（这会导致 PWA 逐生审核看不到 AI 批语）")
+    else:
+        logger.debug("[草稿] 本次未执行评阅步骤，跳过评阅草稿写入")
 
     # run 汇总记录（D8：任务包 = 执行历史；任务包内 journal 数组不入库但存在于工作区副本）
     summary_rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "run_id": run_id,
