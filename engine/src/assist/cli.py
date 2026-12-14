@@ -2920,6 +2920,18 @@ def grade(obj, task_path, pads_dir, images_dir, rerun, steps, allow_partial, xxt
     try:
         rec = run_step(tp, ws, rerun, **kwargs) if rerun else run_task(tp, ws, **kwargs)
     except GradingInputError as exc:
+        # 转写失败往往不是“再点一次”就能解决：把可操作建议同时输出给
+        # CLI 终端和 PWA（PWA 解析 __GRADE_ADVICE__ 标记后展示）。
+        try:
+            from .grading.transcribe import transcribe_failure_advice
+            advice = transcribe_failure_advice(str(exc))
+        except Exception:  # noqa: BLE001 —— 建议生成失败不掩盖原始错误
+            advice = {}
+        if advice:
+            click.echo("__GRADE_ADVICE__" + json.dumps(advice, ensure_ascii=False))
+            click.echo("【处理建议】" + str(advice.get("title") or ""))
+            for _i, _tip in enumerate(advice.get("tips") or [], start=1):
+                click.echo(f"  {_i}. {_tip}")
         raise click.ClickException(str(exc)) from None
     click.echo(f"完成 run_id={rec['run_id']} steps={rec['steps_done']}\n产物目录={rec['bucket']}")
     # D219：如实汇报本次评阅做了什么（避免“什么都没做也显示✅完成”）

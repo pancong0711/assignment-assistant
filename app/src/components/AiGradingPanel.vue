@@ -444,6 +444,19 @@ async function pollJob(jobId: string, label: string, rowName = '',
           else if (dp.ok && typeof dp.count === 'number') draftWarn = `；草稿 ${dp.count} 份`
         } catch { /* ignore */ }
       }
+      // D246：转写失败给出可操作建议（不能只显示底层 JSON/长度错误）。
+      // CLI 输出 __GRADE_ADVICE__ 结构化标记，PWA 完整展示标题和分步建议。
+      let adviceWarn = ''
+      const am = (job.lines || []).filter(l => l.startsWith('__GRADE_ADVICE__')).slice(-1)[0]
+      if (am) {
+        try {
+          const adv = JSON.parse(am.slice('__GRADE_ADVICE__'.length)) as
+            { title?: string; tips?: string[] }
+          const tips = (adv.tips || []).filter(Boolean)
+          adviceWarn = `\n\n【处理建议】${adv.title || ''}`
+            + (tips.length ? `\n${tips.map((t, i) => `${i + 1}. ${t}`).join('\n')}` : '')
+        } catch { /* ignore malformed advice */ }
+      }
       const detail = marker
         ? `（新评 ${st.evaluated ?? 0} · 跳过已有 ${st.skippedExisting ?? 0}`
           + ` · 无题目 ${st.skippedNoItems ?? 0} · 失败 ${st.failed ?? 0}）`
@@ -458,7 +471,7 @@ async function pollJob(jobId: string, label: string, rowName = '',
       } else {
         final = `✅ ${label}完成${detail}`
       }
-      final += draftWarn
+      final += draftWarn + adviceWarn
       if (rowName) rowMsg.value = { ...rowMsg.value, [rowName]: final }
       else progress.value = final
       return { ok: done, status: String(job.status || ''), final }
@@ -2184,7 +2197,8 @@ onMounted(async () => {
         有学生转录失败时仍继续（默认中止）
       </label>
     </div>
-    <p v-if="progress || gradeJob" class="hint" style="margin-top:6px"
+    <p v-if="progress || gradeJob" class="hint"
+       style="margin-top:6px; white-space:pre-wrap"
        :style="gradeJob ? 'color:#7a5c00' : ''">
       <template v-if="gradeJob">
         ⏳ 当前任务：{{ gradeJob.scope === 'class' ? '全班' : '逐生' }}批阅
@@ -2361,7 +2375,7 @@ onMounted(async () => {
                 {{ rowBusy === s.name ? '…' : '转写+批阅' }}
               </button>
               ｜<button class="btn small" @click="onReviewOpen(s)">审核</button>
-              <div v-if="rowMsg[s.name]" class="hint" style="margin-top:2px; white-space:normal">
+              <div v-if="rowMsg[s.name]" class="hint" style="margin-top:2px; white-space:pre-wrap">
                 {{ rowMsg[s.name] }}
               </div>
             </td>

@@ -47,6 +47,55 @@ def _format_parse_failure(exc: json.JSONDecodeError) -> str:
             "本地修复与格式降级均已尝试，请检查模型输出质量/是否被截断后重试")
 
 
+def transcribe_failure_advice(error: str) -> dict:
+    """把转写失败文本转成 PWA/CLI 共用的可操作建议。
+
+    只根据错误分类给通用建议，不包含学生姓名、图片路径或模型返回原文。
+    返回 {} 表示不是可识别的转写配置/输出问题。
+    """
+    text = str(error or "")
+    if ("finish_reason='length'" in text or "finish_reason=\"length\"" in text
+            or "reasoning_content=" in text):
+        return {
+            "kind": "transcription_reasoning_length",
+            "title": "转写模型把输出预算耗在思考过程上",
+            "tips": [
+                "优先把「转写段」换成明确支持图片输入的非推理型视觉模型；"
+                "推理模型即使提高 max_tokens，也可能继续把预算花在 reasoning_content 上。",
+                "系统已会自动把转写 max_tokens 从 8192 逐级提高到 65536；"
+                "若仍失败，请确认当前 provider 允许这样的输出上限。",
+                "仍失败时，减少单名学生一次提交的图片页数或图片分辨率，"
+                "分页转写后再合并。",
+                "到「模型设置」用“测试”确认转写段的视觉能力和端点配置，"
+                "不要只填写文本模型。",
+            ],
+        }
+    if "LLM 返回空内容" in text or "模型返回空内容" in text:
+        return {
+            "kind": "transcription_empty_response",
+            "title": "转写模型没有返回最终内容",
+            "tips": [
+                "确认「转写段」使用的是支持图片输入的视觉模型。",
+                "确认 provider 支持当前 response_format；系统会自动降级重试，"
+                "但部分端点仍可能静默返回空内容。",
+                "若使用推理型模型，检查输出 token 上限，或改用非推理视觉模型。",
+            ],
+        }
+    if ("模型返回内容不是合法 JSON" in text or "JSON解析失败" in text
+            or "Expecting value" in text or "Unterminated string" in text):
+        return {
+            "kind": "transcription_bad_json",
+            "title": "模型输出不是合法 JSON",
+            "tips": [
+                "先重试一次；若持续失败，换一个更稳定的视觉模型。",
+                "减少单次图片页数，避免输出过长被截断。",
+                "检查 provider 是否真正支持 json_schema / json_object；"
+                "系统会自动降级，但最终仍以模型输出为准。",
+            ],
+        }
+    return {}
+
+
 # D148：模型经常把 LaTeX 直接写进 JSON 字符串（`"\frac{1}{2}"`）。
 # 问题在于 `\f` `\t` `\b` `\n` `\r` 恰好都是**合法 JSON 转义**，
 # 于是 json.loads 会"成功"但把 `\frac` 变成「换页符 + rac」——
