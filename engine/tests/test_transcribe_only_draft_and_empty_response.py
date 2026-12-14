@@ -78,9 +78,11 @@ class _SeqVisionClient:
     def __init__(self, responses: list[str]):
         self.responses = list(responses)
         self.calls: list[dict | None] = []
+        self.max_tokens: list[int] = []
 
     def chat_with_images(self, **kwargs) -> str:
         self.calls.append(kwargs.get("response_format"))
+        self.max_tokens.append(int(kwargs.get("max_tokens") or 0))
         if not self.responses:
             return ""
         return self.responses.pop(0)
@@ -115,3 +117,26 @@ def test_transcribe_all_empty_reports_empty_response_not_json_decode(tmp_path, m
     assert "Expecting value" not in msg
     assert "学生丙" in msg
     assert len(client.calls) == T._TRANSCRIBE_ATTEMPTS
+
+
+def test_transcribe_length_limited_escalates_max_tokens(tmp_path, monkeypatch):
+    """finish_reason=length 表示思考占满输出：应翻倍 max_tokens 重试。"""
+    monkeypatch.setattr(T.time, "sleep", lambda _x: None)
+    client = _SeqVisionClient([])
+
+    def chat_with_images(**kwargs):
+        client.calls.append(kwargs.get("response_format"))
+        client.max_tokens.append(int(kwargs.get("max_tokens") or 0))
+        if len(client.max_tokens) == 1:
+            raise LLMEmptyResponseError(
+                "LLM 返回空内容（finish_reason='length'；reasoning_content=27303 字）",
+                finish_reason="length", reasoning_chars=27303)
+        return json.dumps(_valid_transcript(), ensure_ascii=False)
+
+    client.chat_with_images = chat_with_images  # type: ignore[method-assign]
+
+    out = T.transcribe_student(client, [Path("a.png")], "学生甲", tmp_path)
+    data = json.loads(out.read_text(encoding="utf-8"))
+
+    assert data["student"] == "学生甲"
+    assert client.max_tokens == [8192, 16384]

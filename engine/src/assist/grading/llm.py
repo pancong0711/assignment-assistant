@@ -56,8 +56,16 @@ class LLMEmptyResponseError(LLMAPIError):
     常见于：模型不支持图片输入、响应格式参数被 provider 静默丢弃、
     推理型模型把 token 全花在 reasoning_content 上，或触发内容过滤。
     单独成类，方便转写等调用方把"空响应"和普通 JSON 语法错误区分开，
-    并据此降级 response_format / 给出可操作提示。
+    并据此降级 response_format / 提高 max_tokens / 给出可操作提示。
+
+    `finish_reason` 与 `reasoning_chars` 供调用方判断是否属于
+    "思考占满输出 token（finish_reason='length'）"并自动扩额重试。
     """
+
+    def __init__(self, message: str, *, finish_reason=None, reasoning_chars: int = 0):
+        super().__init__(message)
+        self.finish_reason = finish_reason
+        self.reasoning_chars = int(reasoning_chars or 0)
 
 
 def load_llm_settings(ws: Path) -> dict:
@@ -567,15 +575,21 @@ class LLMClient:
         if not text.strip():
             finish = choice.get("finish_reason")
             reasoning = msg.get("reasoning_content") if isinstance(msg, dict) else None
+            reasoning_chars = len(reasoning) if isinstance(reasoning, str) and reasoning.strip() else 0
             detail = f"finish_reason={finish!r}"
-            if isinstance(reasoning, str) and reasoning.strip():
-                detail += f"；reasoning_content={len(reasoning)} 字"
+            if reasoning_chars:
+                detail += f"；reasoning_content={reasoning_chars} 字"
+            hint = ("推理型模型已将输出 token 全用在思考上，最终 JSON 未产出；"
+                    "请提高输出 token 上限或改用非推理视觉模型。"
+                    if finish == "length"
+                    else "请检查：① 转写模型是否支持图片输入；"
+                         "② provider 是否支持当前 response_format（可尝试降级）；"
+                         "③ 推理型模型是否因输出/思考 token 上限而未产出最终 JSON。")
             raise LLMEmptyResponseError(
                 "LLM 返回空内容（HTTP 200，但 assistant content 为空；"
-                + detail
-                + "）。请检查：① 转写模型是否支持图片输入；"
-                  "② provider 是否支持当前 response_format（可尝试降级）；"
-                  "③ 推理型模型是否因输出/思考 token 上限而未产出最终 JSON。"
+                + detail + "）。" + hint,
+                finish_reason=finish,
+                reasoning_chars=reasoning_chars,
             )
         return text
 

@@ -26,8 +26,12 @@ from .prompts import TRANSCRIPTION_PROMPT  # noqa: E402
 TRANSCRIBE_USER_TEXT = ("请把这份物理作业图片转录为结构化 JSON："
                         "逐题分开「题目 / 作答」，示意图只做语义描述，不要画图。")
 
-# 转录解析重试（迁移旧 transcriber 的 5 次尝试逻辑，收敛为 3 次即可）
-_TRANSCRIBE_ATTEMPTS = 3
+# 转录解析重试。推理型视觉模型可能先把大量 token 花在 reasoning_content 上，
+# 直到 finish_reason=length 仍没有最终 JSON；因此不能把 3 次机会全耗在同一个
+# max_tokens 上。下面会在命中 length 时自动翻倍输出预算。
+_TRANSCRIBE_ATTEMPTS = 5
+_TRANSCRIBE_MAX_TOKENS = 8192
+_TRANSCRIBE_MAX_TOKENS_CAP = 65536
 
 _EMPTY_RESPONSE_HINT = (
     "模型返回空内容（HTTP 200，但 assistant content 为空，无法解析 JSON）。"
@@ -676,6 +680,7 @@ def transcribe_student(client: LLMClient, images: list[Path], student: str,
                                      {"type": "json_object"},
                                      None]
     _fi = 0
+    _max_tokens = _TRANSCRIBE_MAX_TOKENS
     for attempt in range(_TRANSCRIBE_ATTEMPTS):
         try:
             raw = client.chat_with_images(
@@ -684,6 +689,7 @@ def transcribe_student(client: LLMClient, images: list[Path], student: str,
                 image_paths=[str(p) for p in images],
                 model=model, temperature=0.1, step="transcription",
                 response_format=_formats[min(_fi, len(_formats) - 1)],
+                max_tokens=_max_tokens,
             )
             if not str(raw or "").strip():
                 # 不能让空串直接进入 json.loads —— 那只会留下无法定位的
@@ -702,12 +708,32 @@ def transcribe_student(client: LLMClient, images: list[Path], student: str,
             # provider 不支持该 response_format，或返回了空内容/坏 JSON → 降一档。
             # 空响应经常是 provider 静默忽略 json_schema 的表现；继续在同一档
             # 重试只会得到同样的空串，必须换输出格式才能自愈。
-            _bad_output = isinstance(e, json.JSONDecodeError) or "空内容" in msg
-            _format_unsupported = ("schema" in msg or "response_format" in msg
-                                   or "unsupported" in msg or "400" in msg)
-            if _fi < len(_formats) - 1 and (_bad_output or _format_unsupported):
-                _fi += 1
-                logger.warning(f"转录[{student}] 输出为空或格式不兼容，降级到第 {_fi + 1} 档：{e}")
+            _length_limited = (
+                getattr(e, "finish_reason", "") == "length"
+                or "finish_reason='length'" in msg
+            )
+            if _length_limited:
+                # 这不是格式问题，而是推理/输出被 max_tokens 截断；
+                # 换格式没有用，直接把输出预算翻倍再试。
+                if _max_tokens < _TRANSCRIBE_MAX_TOKENS_CAP:
+                    old_mt = _max_tokens
+                    _max_tokens = min(_max_tokens * 2, _TRANSCRIBE_MAX_TOKENS_CAP)
+                    logger.warning(
+                        f"转录[{student}] 推理内容占满输出上限（max_tokens={old_mt}，"
+                        f"{getattr(e, 'reasoning_chars', 0) or '大量'} 字思考），"
+                        f"提高至 {_max_tokens} 重试")
+                    if attempt < _TRANSCRIBE_ATTEMPTS - 1:
+                        time.sleep(1)
+                    continue
+                logger.error(f"转录[{student}] 已达到转录输出上限 "
+                             f"max_tokens={_max_tokens}，模型仍未产出最终 JSON")
+            else:
+                _bad_output = isinstance(e, json.JSONDecodeError) or "空内容" in msg
+                _format_unsupported = ("schema" in msg or "response_format" in msg
+                                       or "unsupported" in msg or "400" in msg)
+                if _fi < len(_formats) - 1 and (_bad_output or _format_unsupported):
+                    _fi += 1
+                    logger.warning(f"转录[{student}] 输出为空或格式不兼容，降级到第 {_fi + 1} 档：{e}")
             if attempt < _TRANSCRIBE_ATTEMPTS - 1:
                 logger.warning(f"转录[{student}] 第{attempt+1}次尝试失败: {e}")
                 time.sleep(1)
