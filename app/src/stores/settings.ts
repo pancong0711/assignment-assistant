@@ -172,6 +172,8 @@ export const useSettingsStore = defineStore('settings', {
     wmAssets: loadWmAssets() as Record<string, string>,
     /** B3/D46-5：题图库（basename → dataURL；仅本浏览器，导出 JSON 只写 img_path hint） */
     figAssets: loadFigAssets() as Record<string, string>,
+    /** D247：题图入库失败原因（空=正常）。 */
+    figPersistError: '' as string,
     /** D87：水印命名样式缓存（离线可用；在线时由引擎覆盖刷新） */
     wmStyles: loadWmStyles() as WmStyle[],
     wmStylesLoaded: false as boolean,
@@ -654,17 +656,27 @@ export const useSettingsStore = defineStore('settings', {
         return null
       }
     },
-    /** B3/D46-5：题图入库（name=basename；预览按 kb 行 img_path 的 basename 命中显示真图）。 */
-    persistFigAsset(name: string, dataUrl: string) {
+    /** B3/D46-5：题图入库（name=basename；预览按 kb 行 img_path 的 basename 命中显示真图）。
+     *  D247：返回是否真的落进了 localStorage —— base64 图片很容易顶爆 5MB 配额，
+     *  旧实现只写内存并静默吞掉失败，教师刷新后题图"消失"（作业纸只剩占位框）。 */
+    persistFigAsset(name: string, dataUrl: string): boolean {
       this.figAssets[name] = dataUrl
-      this.persistFigAssets()
+      return this.persistFigAssets()
     },
     removeFigAsset(name: string) {
       delete this.figAssets[name]
       this.persistFigAssets()
     },
-    persistFigAssets() {
-      try { localStorage.setItem(LS_FIG_ASSETS_KEY, JSON.stringify(this.figAssets)) } catch { /* 容量/隐私降级 */ }
+    persistFigAssets(): boolean {
+      try {
+        localStorage.setItem(LS_FIG_ASSETS_KEY, JSON.stringify(this.figAssets))
+        this.figPersistError = ''
+        return true
+      } catch {
+        this.figPersistError = '题图素材超出浏览器本地存储配额（或处于隐私模式）：'
+          + '本次图片仅在本页内存中，刷新后会丢失——请压缩图片，或连接 workspace 目录把图写进 kb/fig/。'
+        return false
+      }
     },
     finishWizard() {
       this.wizardDone = true

@@ -54,27 +54,86 @@ export async function restartEngine(engineAddr: string, token?: string): Promise
   return Boolean(o?.ok)
 }
 
-/** B4：把 PWA 内存 KbBook 交引擎 openpyxl 原位写回（保留样式），返回引擎写入路径。 */
+/** D247：区分「引擎没连上」与「引擎明确拒绝」。
+ *  调用方据此决定能否安全降级：
+ *  - 网络层失败（fetch reject / 超时 / HTTP 0）→ 可以走 File System Access 纯数据写回；
+ *  - 引擎返回了 4xx/5xx + error 文案 → **不得**静默覆盖教师文件，必须把原因摊开。 */
+export interface EngineCallError extends Error {
+  /** true = 请求根本没到达引擎（离线/断网/超时） */
+  network?: boolean
+  /** 引擎返回的 HTTP 状态码（网络层失败时为 0） */
+  status?: number
+}
+
+export function isEngineNetworkError(e: unknown): boolean {
+  return Boolean((e as EngineCallError | null)?.network)
+}
+
+export interface KbWriteResult {
+  path: string
+  /** 引擎实际写入的章数 / 题数（旧引擎不返回时为 -1） */
+  chapters: number
+  rows: number
+}
+
+/** D247：把 PWA 的 `[{name, rows}]` 规范成 CLI/serve 契约 `{sheet: [条目]}`。
+ *  引擎两侧（新/旧）都认 dict 形状：新引擎 `normalize_chapters` 两种都收，
+ *  旧引擎只认 dict —— 前端先转一道，现场未更新的引擎也能样式写回成功。 */
+export function canonicalChaptersForWrite(chapters: unknown): unknown {
+  if (!Array.isArray(chapters)) return chapters
+  const out: Record<string, unknown> = {}
+  for (const ch of chapters) {
+    if (!ch || typeof ch !== 'object') continue
+    const c = ch as Record<string, unknown>
+    const name = String(c.name ?? c.chap ?? c.sheet ?? c.title ?? '').trim()
+    if (!name) continue
+    out[name] = c.rows ?? c.items ?? []
+  }
+  return out
+}
+
+/** B4：把 PWA 内存 KbBook 交引擎 openpyxl 原位写回（保留样式）。
+ *  `chapters` 允许两种形状：PWA 的 `[{name, rows}]` 或 CLI 契约 `{sheet:[条目]}`；
+ *  发送前统一成 dict（兼容旧引擎），新引擎侧 `normalize_chapters` 再兜一层。 */
 export async function writeKbViaEngine(
   engineAddr: string, token: string | undefined, kind: string, chapters: unknown,
-): Promise<string> {
+): Promise<KbWriteResult> {
   const base = normalizeEngineAddr(engineAddr)
-  const res = await fetch(engineUrlWithToken(base, '/kb/write', token), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind, chapters }),
-  })
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`
-    try {
-      const o = (await res.json()) as { error?: string }
-      if (o?.error) detail = o.error
-    } catch { /* ignore */ }
-    throw new Error(`引擎写回失败：${detail}`)
+  let res: Response
+  try {
+    res = await fetch(engineUrlWithToken(base, '/kb/write', token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, chapters: canonicalChaptersForWrite(chapters) }),
+    })
+  } catch (e) {
+    const err: EngineCallError = new Error(`引擎无响应：${String((e as Error)?.message || e)}`)
+    err.network = true
+    err.status = 0
+    throw err
   }
-  const o = (await res.json()) as { ok?: boolean; path?: string }
-  if (!o?.ok) throw new Error(`引擎写回失败：${o?.path ?? 'unknown'}`)
-  return String(o.path ?? '')
+  let o: { ok?: boolean; path?: string; error?: string; chapters?: number; rows?: number } = {}
+  try {
+    o = (await res.json()) as typeof o
+  } catch { /* 非 JSON（如被反代/重定向成 HTML）：按状态码给文案 */ }
+  if (!res.ok) {
+    const detail = o?.error ? `HTTP ${res.status}：${o.error}` : `HTTP ${res.status}`
+    const err: EngineCallError = new Error(detail)
+    err.network = false
+    err.status = res.status
+    throw err
+  }
+  if (!o?.ok) {
+    const err: EngineCallError = new Error(o?.error || o?.path || '引擎未确认写入')
+    err.network = false
+    err.status = res.status
+    throw err
+  }
+  return {
+    path: String(o.path ?? ''),
+    chapters: Number.isFinite(o.chapters) ? Number(o.chapters) : -1,
+    rows: Number.isFinite(o.rows) ? Number(o.rows) : -1,
+  }
 }
 
 /** 订阅安装进度（SSE），返回最后状态 rc（0=成功；负/非0=失败）。onLine 每次 stdout 行回调。 */

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { KB_KINDS, KB_KIND_LABELS, type KbKind } from '../lib/kb'
+import { KB_KINDS, KB_KIND_LABELS, imgBasename, type KbKind } from '../lib/kb'
 import { useKbStore, getKbDirHandle } from '../stores/kb'
 import { createRowKeyer } from '../lib/stableRowKey'
 import { listDirEntryNames } from '../lib/fsAccess'
@@ -21,7 +21,10 @@ async function reloadFromEngine() {
     const r = await fetchKbFull(settings.engineUrl, settings.engineToken)
     if (!r?.ok || !r.kb) { status.value = `读取失败：${r?.error || '引擎未返回题库'}`; return }
     const n = kb.adoptEngineKb(r.kb)
-    status.value = `已从引擎重载题库：${n} 道题（含知识点标注）`
+    // D247：adoptEngineKb 只换内存（D170 防卡顿设计），持久化由其调用方负责。
+    // 此前这里漏了 persist —— 「从引擎重载题库」看到的题刷新后又会消失。
+    kb.persistDebounced()
+    status.value = `已从引擎重载题库：${n} 道题（含知识点标注；正写入浏览器本地缓存）`
   } catch (e) {
     status.value = `重载失败：${String((e as Error).message || e)}（引擎在线吗？）`
   }
@@ -330,11 +333,13 @@ async function uploadFig(row: { id: string; content: string; img_path: string; p
   const dataUrl = await new Promise<string>((res) => { reader.onload = () => res(String(reader.result ?? '')); reader.readAsDataURL(file) })
   if (!dataUrl.startsWith('data:image')) { status.value = '不是有效的图片文件。'; return }
   settings.persistFigAsset(file.name, dataUrl)
-  // D224：写入后立即校验（超出 localStorage 配额时内存有、落盘失败；这里至少确认内存态）
+  // D224/D247：写入后立即校验（内存 + 落盘）。base64 图片很容易顶爆 localStorage quota；
+  // 旧实现在配额失败时仍然报"已入库"，刷新后题图就没了（作业纸只剩占位框）。
   if (!settings.figAssets[file.name]) {
     status.value = `❌ 图片未能存入浏览器（${file.name}）：可能是 localStorage 配额不足，请压缩图片后重试。`
     return
   }
+  const figSaved = !settings.figPersistError
   // D223：**始终替换**该行的 img_path（旧实现只在空路径时赋值 → 换图无效）。
   const prev = String(row.img_path || '')
   row.img_path = `fig/${file.name}`
@@ -358,9 +363,10 @@ async function uploadFig(row: { id: string; content: string; img_path: string; p
   }
   // D224：状态里带上“缩略图是否命中”，下次反馈问题时可直接判断是存图还是渲染问题
   const hit = !!figThumb(row.img_path)
+  const persistWarn = figSaved ? '' : `｜⚠ ${settings.figPersistError}`
   status.value = `题图 ${file.name} 已入库（img_path=${row.img_path}`
     + (prev && prev !== row.img_path ? `；原 ${prev} 已替换` : '')
-    + `；缩略图${hit ? '已刷新' : '未命中（请检查文件名/素材库）'}）${wrote}`
+    + `；缩略图${hit ? '已刷新' : '未命中（请检查文件名/素材库）'}）${wrote}${persistWarn}`
 }
 
 function dataUrlToBlob(dataUrl: string): Blob {
@@ -382,8 +388,8 @@ function clearFig(row: { img_path: string }) {
 
 function figThumb(imgPath: string): string {
   if (!imgPath) return ''
-  const base = imgPath.split('/').pop() ?? imgPath
-  return settings.figAssets[base] ?? ''
+  // D247：用共享 basename（兼容 `/` 与 `\`），避免绝对/Windows 路径查不到素材
+  return settings.figAssets[imgBasename(imgPath)] ?? ''
 }
 
 const activeKind = ref<KbKind>('problems')
@@ -462,8 +468,14 @@ function connectWorkspace() {
 }
 
 function saveOrExport(kind: KbKind) {
+  status.value = `正在写回 ${kind}.xlsx…`
   void kb.saveKind(kind).then((msg) => {
+    // D247：写回失败（❌）不再一闪而过——除状态行外再弹一次，
+    // 教师过去看到的「已写回 + 一句尾巴」正是被这条静默降级掩盖的。
     status.value = msg
+    if (msg.startsWith('❌')) window.alert(msg)
+  }, (e: unknown) => {
+    status.value = `❌ 写回异常：${String((e as Error)?.message || e)}`
   })
 }
 
@@ -474,10 +486,14 @@ function loadDemoData() {
 }
 
 function addChapter() {
-  const name = window.prompt('新章 sheet 名（如 chap10）')
+  const raw = window.prompt('新章 sheet 名（如 chap10）')
+  if (!raw) return
+  // D247：与 addChapter 内部同一套净化（此前 select 绑定的是未净化名 → 含非法字符时选不中）
+  const name = raw.replace(/[[\]:*?/\\]/g, '_').slice(0, 31)
   if (!name) return
-  kb.addChapter(activeKind.value, name.replace(/[[\]:*?/\\]/g, '_').slice(0, 31))
+  kb.addChapter(activeKind.value, name)
   activeChap.value = name
+  kb.persist()   // D247：新增章此前只改内存，刷新即丢
 }
 </script>
 
@@ -531,13 +547,21 @@ function addChapter() {
           class="btn small"
           style="margin-left:6px"
           :disabled="activeChap === ''"
-          @click="kb.removeChapter(activeKind, activeChap); pickChapter()"
+          @click="kb.removeChapter(activeKind, activeChap); pickChapter(); kb.persist()"
         >删除本章</button>
         <label class="field" style="margin-left:14px">筛选关键字：<input type="text" v-model="filter" placeholder="id / 题干关键词" /></label>
       </p>
 
-      <div v-if="!kb.hasData" class="notice">题库为空：请「载入教师 xlsx」或点「载入示例数据」先把数据读进内存（数据只在本机浏览器/本地目录，不上传）。</div>
+      <!-- D247：浏览器没记住题库/题图时必须显性告警（过去是静默吞掉 → 刷新后新题/题图"消失"）。
+           注意：必须放在 v-if/v-else 链**之前**，否则会打断下方 table 的 v-else 配对。 -->
+      <div v-if="kb.persistError" class="notice" style="border-color:#c0392b;color:#c0392b">
+        ⚠ {{ kb.persistError }}
+      </div>
+      <div v-if="settings.figPersistError" class="notice" style="border-color:#c0392b;color:#c0392b">
+        ⚠ {{ settings.figPersistError }}
+      </div>
 
+      <div v-if="!kb.hasData" class="notice">题库为空：请「载入教师 xlsx」或点「载入示例数据」先把数据读进内存（数据只在本机浏览器/本地目录，不上传）。</div>
       <table v-else class="grid">
         <thead>
           <tr>

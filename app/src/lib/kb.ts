@@ -78,6 +78,39 @@ export function scopeQuestionId(chap: string, qid: string): string {
   return `${head}${q}`
 }
 
+/* ---------------- D247：题图路径归一（引擎 ↔ PWA 往返） ----------------
+ * 引擎 `read_xlsx()` 为了出图方便，会把存在的 `img_path` 解析成**绝对路径**
+ * （`<ws>/kb/fig/a.png`）。PWA 的 `/kb/full` 重载拿到的是这份绝对路径：
+ *   - 表格里显示成机器路径，换机器/导出就废；
+ *   - Windows 反斜杠路径下 `split('/').pop()` 取不到文件名 → 命中不了本地题图库
+ *     → 作业纸上只剩占位框。
+ * 因此：**对外展示/写回一律用 `<kb>/` 相对路径**，只在渲染时取 basename 查库。 */
+
+/** 取路径最后一段文件名（兼容 `/` 与 `\` 两种分隔符）。 */
+export function imgBasename(p: string): string {
+  const s = String(p ?? '').replace(/\\/g, '/')
+  const i = s.lastIndexOf('/')
+  return i >= 0 ? s.slice(i + 1) : s
+}
+
+/** 把任意来源的 img_path 折回 `<kb>/` 相对路径（幂等）。
+ *  - `fig/a.png` → 原样；
+ *  - `/ws/kb/fig/a.png` / `C:\ws\kb\fig\a.png` → `fig/a.png`；
+ *  - 其它绝对路径 → `fig/<basename>`（kb/fig 是题图约定目录）；
+ *  - 空串 → 空串。 */
+export function kbRelativeImgPath(p: string): string {
+  const raw = String(p ?? '').trim()
+  if (!raw) return ''
+  const s = raw.replace(/\\/g, '/')
+  const isAbs = s.startsWith('/') || /^[A-Za-z]:\//.test(s)
+  if (!isAbs) return s
+  const marker = '/kb/'
+  const i = s.toLowerCase().lastIndexOf(marker)
+  if (i >= 0) return s.slice(i + marker.length)
+  const base = imgBasename(s)
+  return /\.(png|jpe?g|webp|gif|bmp)$/i.test(base) ? `fig/${base}` : s
+}
+
 /** 找出加前缀后仍重复的 id（应视为数据错误）。
  *  计数口径：**出现次数**，因此同一 sheet 内重复（`[a,a]`）与跨 sheet 撞名都能检出。 */
 export function findDuplicateIds(chapters: Array<{ name: string; rows: KbRow[] }>): Record<string, string[]> {

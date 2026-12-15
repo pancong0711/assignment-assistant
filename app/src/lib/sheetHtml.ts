@@ -26,7 +26,7 @@ import { gridBodyStyle, gridLineStyles, resolveGrid,
   seedIndex, copyContent, SUMMARY_ID, SUMMARY_CONTENT, TRANSLATION_ID,
   type Taskpad } from './taskpad'
 import type { KbBook, KbKind } from './kb'
-import { scopeQuestionId } from './kb'
+import { imgBasename, scopeQuestionId } from './kb'
 import { renderRich, renderRichInline, stripMarkup } from './richdoc'
 
 export interface SheetHtmlStudent {
@@ -411,7 +411,8 @@ export function normalizeIndent(indent?: string): 'none' | 'first' | 'hanging' {
 function figHtml(imgPath?: string, figAssets?: Record<string, string>,
                  figure?: { scale?: number; pos?: string; max_w_mm?: number; max_h_mm?: number }): string {
   if (!imgPath) return ''
-  const base = imgPath.split('/').pop() ?? imgPath
+  // D247：反斜杠（Windows 绝对路径）同样能取到 basename，避免命中不了题图库
+  const base = imgBasename(imgPath)
   const hit = figAssets?.[base]
   const scale = Math.max(0.2, Math.min(2, Number(figure?.scale ?? 1)))
   const pos = normalizeFigurePos(figure?.pos)

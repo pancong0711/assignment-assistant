@@ -15,6 +15,7 @@
  *  渲染与「题库编辑器/作业纸」共用 richdoc.renderRich（同一白名单 + 同一 KaTeX 定界符）。
  */
 import { renderRich } from './richdoc'
+import { imgBasename } from './kb'
 
 export interface AnswerItem {
   /** 题库 id（全局唯一）。 */
@@ -170,7 +171,7 @@ function katexScript(): string {
 function figHtml(imgPath: string | undefined, figAssets?: Record<string, string>): string {
   const hint = String(imgPath ?? '').trim()
   if (!hint) return ''
-  const base = hint.split('/').pop() ?? hint
+  const base = imgBasename(hint)   // D247：兼容 Windows 反斜杠路径
   const hit = figAssets?.[base]
   if (hit) {
     return `<img class="answer-fig" src="${esc(hit)}" alt="题图：${esc(base)}">`

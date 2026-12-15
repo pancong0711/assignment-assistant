@@ -1680,7 +1680,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/kb/write":
             # B4：PWA 把内存 KbBook（kind + chapters）交给引擎，openpyxl 原位改值保留样式。
+            # D247：chapters 兼容两种形状 —— PWA 的 `[{name, rows}]` 与 CLI 的 `{sheet:[条目]}`；
+            # 归一失败必须给出**具体原因**（旧文案 "kind/chapters required" 让教师以为没传数据）。
             from .files import snapshot, write_chapters_preserving
+            from .files.kb_io import normalize_chapters
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -1689,18 +1692,28 @@ class Handler(BaseHTTPRequestHandler):
                 return
             kind = str((payload or {}).get("kind") or "")
             chapters = (payload or {}).get("chapters")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", kind) or not isinstance(chapters, dict):
-                self._json({"ok": False, "error": "kind/chapters required"}, 400)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", kind):
+                self._json({"ok": False, "error": f"非法 kind：{kind or '(空)'
+                                                  }（字母/数字/_/-，≤64）"}, 400)
+                return
+            try:
+                norm = normalize_chapters(chapters, kind=kind)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
                 return
             try:
                 kb_dir = Path(self.ws).resolve() / "kb"
                 kb_dir.mkdir(parents=True, exist_ok=True)
                 snapshot(kb_dir, [kind])
-                out = write_chapters_preserving(kb_dir / f"{kind}.xlsx", chapters)
+                out = write_chapters_preserving(kb_dir / f"{kind}.xlsx", norm)
             except Exception as exc:  # noqa: BLE001
+                logger.warning(f"/kb/write 失败（{kind}）：{exc}")
                 self._json({"ok": False, "error": str(exc)}, 500)
                 return
-            self._json({"ok": True, "path": str(out), "kind": kind})
+            n_rows = sum(len(v) for v in norm.values())
+            logger.info(f"/kb/write 已写回 {out}（{len(norm)} 章 / {n_rows} 题）")
+            self._json({"ok": True, "path": str(out), "kind": kind,
+                        "chapters": len(norm), "rows": n_rows})
             return
         if (m_cancel := re.fullmatch(r"/jobs/([A-Za-z0-9_\-]+)/cancel", u.path)):
             # D192：真正终止一个卡住的扫码登录任务（其它 job 也可用，但仅供显式重开场景）。

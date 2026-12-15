@@ -378,15 +378,17 @@ def kb_write(obj, input_path, kind, workspace, verbose):
     import re
     from .files import snapshot as snap
     from .files import write_chapters_preserving
-    from .files.kb_io import validate_sheet_name
+    from .files.kb_io import normalize_chapters, validate_sheet_name
     ws = _setup(verbose or obj.get("verbose"), workspace)
     payload = json.loads(Path(input_path).read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise click.ClickException("JSON 顶层必须是对象")
+    if not isinstance(payload, dict) and not isinstance(payload, list):
+        raise click.ClickException("JSON 顶层必须是对象（{sheet:[条目]}）或章节数组（[{name, rows}]）")
     if kind:
-        targets = {kind: payload}
+        # D247：--kind 时 chapters 允许 PWA 的 [{name, rows}] 形状
+        targets = {kind: normalize_chapters(payload, kind=kind)}
     else:
-        targets = {k: v for k, v in payload.items() if isinstance(v, dict)}
+        targets = {k: normalize_chapters(v, kind=str(k))
+                   for k, v in payload.items() if isinstance(v, (dict, list))}
     if not targets:
         raise click.ClickException("没有可写入的 kind 数据")
     kb_dir = _kb_dir(ws)

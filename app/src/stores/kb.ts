@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import {
-  KB_KINDS, emptyRow,
+  KB_KINDS, emptyRow, kbRelativeImgPath,
   type KbBook, type KbKind, type KbRow,
 } from '../lib/kb'
 import { readKbXlsx, writeKbXlsx } from '../lib/kbXlsx'
@@ -93,6 +93,11 @@ export const useKbStore = defineStore('kb', {
     /** 已连接的 kb 所在目录句柄名字（句柄本体存内存，不序列化） */
     fsDirName: '' as string,
     dirty: false,
+    /** D247：最近一次 localStorage 持久化失败的原因（空=正常）。
+     *  教师反馈「加过题目刷新就没了」的直接成因：persist() 过去把配额超限
+     *  静默吞掉，内存里改了但浏览器没记住 → 刷新回滚；而「从引擎重载题库」
+     *  读的是磁盘 xlsx，于是看起来"引擎有、页面没有"。这里必须让它可见。 */
+    persistError: '' as string,
     /** D100-T6：题库 solution 版本库「生效答案」索引（qid → {text, from, version, ...}）。
      *  来源 = 引擎 `GET /kb/solutions`（批量）；引擎离线时为空 → 全部回落 xlsx `solution` 列。
      *  不持久化（每次刷新重拉，避免 xlsx 与版本库长期漂移）。 */
@@ -352,7 +357,8 @@ export const useKbStore = defineStore('kb', {
             rows: (rows || []).map((r: any) => ({
               id: String(r.id ?? ''),
               content: String(r.content ?? ''),
-              img_path: String(r.img_path ?? ''),
+              // D247：引擎 read_xlsx 会返回绝对题图路径 → 折回 `<kb>/` 相对路径
+              img_path: kbRelativeImgPath(String(r.img_path ?? '')),
               page: String(r.page ?? ''),
               related: String(r.related ?? ''),
               type: String(r.type ?? ''),
@@ -412,28 +418,43 @@ export const useKbStore = defineStore('kb', {
       downloadData(bin, `${kind}${suffix}.xlsx`,
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     },
-    /** 写回顺序（B4）：
+    /** 写回顺序（B4 / D247）：
      *  ① 引擎在线 → POST /kb/write，openpyxl 原位改值保留样式 + .history 快照；
-     *  ② 否则回退 File System Access 原地写（SheetJS 纯数据，会丢样式）；
-     *  ③ 再不行下载文件（D11 降级）。
+     *  ② **引擎明确拒绝**（4xx/5xx，带 error 文案）→ 直接返回错误，不再悄悄降级：
+     *     旧实现把失败拼进成功文案里，教师以为样式保住了，实际被 SheetJS 纯数据覆盖，
+     *     字体/边框/列宽全丢（现场「写回后题图/排版不对」的成因之一）；
+     *  ③ 仅当引擎根本没连上（网络层失败 / 状态过期）才回退 File System Access 原地写；
+     *  ④ 再不行下载文件（D11 降级）。
      *  translation 是中文例外表，PWA 读到的是合成后的通用 KbBook，暂不走样式写回。 */
     async saveKind(kind: KbKind): Promise<string> {
       let engineNote = ''
       if (kind !== 'translation') {
-        try {
-          const { useSettingsStore } = await import('./settings')
-          const settings = useSettingsStore()
-          if (settings.engineOnline) {
-            const { writeKbViaEngine } = await import('../lib/engineClient')
-            const path = await writeKbViaEngine(
+        const { useSettingsStore } = await import('./settings')
+        const settings = useSettingsStore()
+        // D247：onMounted 的 ping 可能已过时（引擎刚起/刚重启）——离线时先补一次握手，
+        // 避免明明能样式写回却走了丢数据的纯数据通道。
+        if (!settings.engineOnline) await settings.pingEngine()
+        if (settings.engineOnline) {
+          const { isEngineNetworkError, writeKbViaEngine } = await import('../lib/engineClient')
+          try {
+            const r = await writeKbViaEngine(
               settings.engineUrl, settings.engineToken, kind, this.books[kind].chapters,
             )
             this.savedAt = new Date().toLocaleTimeString()
             this.dirty = false
-            return `已通过引擎样式保留写回 ${path}（写前自动 .history 快照）`
+            this.persistDebounced()   // D247：磁盘已是最新，同步刷一次本地缓存
+            return `已通过引擎样式保留写回 ${r.path}`
+              + `（${r.chapters} 章 / ${r.rows} 题，写前自动 .history 快照）`
+          } catch (e) {
+            const err = e as Error
+            if (!isEngineNetworkError(err)) {
+              // 引擎明确拒绝：不落盘，把原因原样交给教师（数据仍在内存/localStorage）
+              return `❌ 引擎写回被拒绝：${err.message}`
+                + '\n题目仍保存在浏览器内存中（未落盘、样式未被覆盖）。'
+                + '可在「设置中心」检测在线/更新引擎后重试，或改用下面的目录写回。'
+            }
+            engineNote = `；⚠ 引擎无响应（${err.message}），已降级为纯数据写回（会丢失 xlsx 样式）`
           }
-        } catch (e) {
-          engineNote = `；引擎样式写回失败：${(e as Error).message}`
         }
       }
       const bin = writeKbXlsx(this.books[kind])
@@ -462,6 +483,7 @@ export const useKbStore = defineStore('kb', {
         await writeFileInDir(dirHandle, target.path, bin)
         this.savedAt = new Date().toLocaleTimeString()
         this.dirty = false
+        this.persistDebounced()
         return `已写回 ${this.fsDirName}/${target.path}${backupNote}${engineNote}`
       }
       this.downloadKind(kind)
@@ -472,8 +494,13 @@ export const useKbStore = defineStore('kb', {
       try {
         localStorage.setItem(LS_KEY, JSON.stringify(data))
         this.savedAt = data.savedAt
-      } catch {
-        // 题库过大超出 localStorage 配额时静默跳过（内存中仍可编辑/导出）
+        this.persistError = ''
+      } catch (e) {
+        // D247：不再静默——记下原因（配额超限 / 隐私模式），界面据此提示教师写回落盘。
+        const name = String((e as Error)?.name || '')
+        this.persistError = /quota/i.test(name + ' ' + String((e as Error)?.message || ''))
+          ? '浏览器本地存储已满（题库过大）：本次修改只在本页内存中，刷新会丢失，请尽快「写回 xlsx」落盘。'
+          : `浏览器未能记住题库（${name || String(e)}）：可能是隐私模式，刷新会丢失，请写回 xlsx。`
       }
     },
     /** D170-T2：**防抖持久化** —— 大题库同步写 localStorage 会卡住主线程。

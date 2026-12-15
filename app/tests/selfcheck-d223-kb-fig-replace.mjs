@@ -30,7 +30,8 @@ must(/`\$\{prefix \? prefix \+ '\/' : ''\}fig\/\$\{file\.name\}`/.test(fn),
   'fig 写回路径未按前缀拼装（连 kb 目录会写成 kb/kb/fig）')
 
 // 3) 覆盖同一文件名时也要刷新（persistFigAsset 应覆盖）
-must(/persistFigAsset\(name: string, dataUrl: string\) \{\s*\n\s*this\.figAssets\[name\] = dataUrl/.test(settings),
+// D247：persistFigAsset 现在返回 boolean（落盘是否成功），正则允许可选返回类型
+must(/persistFigAsset\(name: string, dataUrl: string\)(?:: \w+)? \{\s*\n\s*this\.figAssets\[name\] = dataUrl/.test(settings),
   'persistFigAsset 未覆盖同名图片')
 
 must(/selfcheck:d223/.test(String(pkg.scripts?.['selfcheck'] || '')), 'selfcheck 链未接入 d223')

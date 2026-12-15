@@ -322,6 +322,97 @@ def validate_sheet_name(name: str) -> str:
     return ""
 
 
+# ---------------- D247：chapters 入参归一（PWA KbBook.chapters 是**数组**） ----------------
+# 背景（教师现场报错「引擎样式写回失败：kind/chapters required」）：
+# PWA 内存里的题库结构是 `book.chapters = [{name, rows}, ...]`（见 app/src/lib/kb.ts），
+# 而本模块与 CLI 的契约是 `{sheet: [条目,...]}`。serve `/kb/write` 过去只认后者，
+# 一旦前端把数组传过来就整批被拒 —— 表现为「样式保留写回」永远失败，
+# 静默降级到 SheetJS 纯数据写回（丢样式），教师还会以为题目没保存成功。
+# 这里统一收口：**两种形状都接受**，并在缺题号时补章节前缀（与 read_xlsx 同语义）。
+
+
+def normalize_chapters(chapters, *, kind: str = "") -> dict[str, list[dict]]:
+    """把 {sheet:[条目]} 或 [{name, rows}] 归一成 {sheet: [条目,...]}。
+
+    - dict：逐键校验值为数组（允许空数组 = 清空该章）；
+    - list：每项须为 {name/chap/sheet/title, rows/items}；
+    - 其它类型 → ValueError（调用方给出可读错误，不再误报"缺参数"）。
+    - 同名重复出现时后者覆盖前者（保持与 dict 语义一致）。
+    """
+    out: dict[str, list[dict]] = {}
+    if chapters is None:
+        raise ValueError(f"{kind or '题库'}：缺少 chapters")
+    if isinstance(chapters, dict):
+        for name, entries in chapters.items():
+            sheet = str(name or "").strip()
+            if not sheet:
+                raise ValueError(f"{kind or '题库'}：存在空章节名")
+            if not isinstance(entries, list):
+                raise ValueError(f"{kind or '题库'}：章节 {sheet} 的条目必须是数组"
+                                 f"（收到 {type(entries).__name__}）")
+            out[sheet] = entries
+        return out
+    if isinstance(chapters, list):
+        for i, ch in enumerate(chapters):
+            if not isinstance(ch, dict):
+                raise ValueError(f"{kind or '题库'}：第 {i + 1} 个章节不是对象")
+            sheet = str(ch.get("name") or ch.get("chap") or ch.get("sheet")
+                        or ch.get("title") or "").strip()
+            if not sheet:
+                raise ValueError(f"{kind or '题库'}：第 {i + 1} 个章节缺少 name")
+            rows = ch.get("rows")
+            if rows is None:
+                rows = ch.get("items")
+            if not isinstance(rows, list):
+                raise ValueError(f"{kind or '题库'}：章节 {sheet} 缺少 rows 数组")
+            out[sheet] = rows
+        return out
+    raise ValueError(f"{kind or '题库'}：chapters 类型应为对象或数组"
+                     f"（收到 {type(chapters).__name__}）")
+
+
+def _kb_relative_img_path(v, kb_dir: Path):
+    """D247：把 `img_path` 里的**绝对路径**折回 `<kb>/` 相对路径再落盘。
+
+    背景：`read_xlsx()` 为了 paper 出图方便，会把存在的 `img_path` 解析成
+    绝对路径返回（`<ws>/kb/fig/a.png`）。调用方（PWA `/kb/full` → `/kb/write`、
+    以及 `apply_related` 的 read→write 往返）若原样写回，xlsx 的 `img_path`
+    就被永久改成某台机器上的绝对路径：
+      - 换机器 / 移动 workspace / 导出 zip 后题图全部失效；
+      - Windows 绝对路径（反斜杠分隔）在 PWA 里 `split('/').pop()`
+        拿不到 basename → 命中不了本地素材库 → 作业纸只剩占位框。
+    写盘前统一折回：仍在 `kb_dir` 内的绝对路径 → 相对 posix 路径（`fig/a.png`）。
+    不是字符串 / 空串 / 无法判定的一律原样保留，不做猜测性改写。
+    """
+    if not isinstance(v, str):
+        return v
+    raw = v.strip()
+    if not raw:
+        return v
+    # 只处理"看起来是绝对路径"的值（POSIX `/...`、Windows 盘符 `C:/...` / `C:\\...`、UNC）
+    is_abs = (raw.startswith("/") or raw.startswith("\\\\")
+              or bool(re.match(r"^[A-Za-z]:[\\/]", raw)))
+    if not is_abs:
+        return v
+    try:
+        base = Path(kb_dir).resolve()
+        cand = Path(raw)
+        if cand.exists():
+            rel = cand.resolve().relative_to(base)
+            return rel.as_posix()
+    except (ValueError, OSError):
+        pass
+    # 文件此刻不存在（例如只是路径 hint）：纯字符串层面剥掉 `<...>/kb/` 前缀
+    norm = raw.replace("\\", "/")
+    marker = "/kb/"
+    idx = norm.rfind(marker)
+    if idx >= 0:
+        return norm[idx + len(marker):]
+    # 兜底：绝对路径已不在 kb 下 → 取 basename 挂到 kb/fig（题图约定目录）
+    name = norm.rsplit("/", 1)[-1].strip()
+    return f"fig/{name}" if re.search(r"\.(png|jpe?g|webp|gif|bmp)$", name, re.I) else v
+
+
 def write_chapters_preserving(xlsx_path: Path, chapters: dict[str, list[dict]],
                               columns: list[str] | None = None) -> Path:
     """把 {sheet: [条目,...]} 写回现有 xlsx，**保留单元格样式**（B4）。
@@ -351,9 +442,12 @@ def write_chapters_preserving(xlsx_path: Path, chapters: dict[str, list[dict]],
             h = str(ws.cell(1, ci).value or "").strip()
             if h in columns and h not in col_idx:
                 col_idx[h] = ci
+        # D247：全新 sheet 的 `ws.max_column` 仍是 1（A1 空）——旧实现直接 +1 会把表头
+        # 整体推到 B 列，首列留空。空表（A1 无值且只有 1 列）从 A 列开始写。
+        empty_sheet = ws.max_row == 1 and ws.max_column == 1 and not ws.cell(1, 1).value
         for col in columns:
             if col not in col_idx:
-                ci = ws.max_column + 1
+                ci = 1 if (empty_sheet and not col_idx) else ws.max_column + 1
                 ws.cell(1, ci, value=col)
                 col_idx[col] = ci
 
@@ -361,6 +455,9 @@ def write_chapters_preserving(xlsx_path: Path, chapters: dict[str, list[dict]],
             for col in columns:
                 cell = ws.cell(ri, col_idx[col])
                 val = _cell(entry, col)
+                if col == "img_path":
+                    # D247：绝不把 read_xlsx 解析出的绝对路径写回 xlsx
+                    val = _kb_relative_img_path(val, xlsx_path.parent)
                 if cell.value != val:
                     cell.value = val  # 只改值，不重建 Cell，样式保留
 
