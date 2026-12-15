@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx'
 import {
-  KB_COLUMNS, KB_COLUMN_WIDTHS, KB_KIND_LABELS, scopeQuestionId,
+  KB_COLUMNS, KB_COLUMN_WIDTHS, KB_KIND_LABELS, kbRelativeImgPath, scopeQuestionId,
   type KbBook, type KbChapter, type KbKind, type KbRow,
 } from './kb'
 
@@ -25,7 +25,10 @@ export async function readKbXlsx(source: Blob | ArrayBuffer, kind: KbKind): Prom
     const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' })
     const rows: KbRow[] = raw.map((r) => ({
       // D111：题号全局唯一（自动 `<chap>-` 前缀；幂等）
-      id: scopeQuestionId(name, str(r.id)), content: str(r.content), img_path: str(r.img_path),
+      id: scopeQuestionId(name, str(r.id)), content: str(r.content),
+      // D248：xlsx 里若残留旧版写入的机器绝对路径（C:\...\kb\fig\a.png），
+      // 读入即折回 `<kb>/` 相对路径，保证缩略图/预览/写回三端一致。
+      img_path: kbRelativeImgPath(str(r.img_path)),
       page: str(r.page), related: str(r.related), type: str(r.type),
       solution: str(r.solution), note: str(r.note),
     }))

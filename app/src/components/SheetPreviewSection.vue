@@ -148,8 +148,12 @@ function scheduleLive() {
   liveTimer = window.setTimeout(() => { liveHtml.value = buildLiveHtml() }, 180)
 }
 const liveKey = computed(() =>
+  // D248：题图素材版本号 / wmStyles 也必须进 key —— 题图素材是异步入库的
+  // （连接 workspace 扫描 kb/fig、或题库编辑器上传后切过来），旧 key 只看
+  // wmAssets，素材到了之后 liveHtml 不会重建 → 预览一直停在占位框。
   JSON.stringify([pad.current, sheetHtmlItems.value, showSamples.value,
-    props.includeWatermark, props.includePageText, settings.wmAssets, layoutResult.value]))
+    props.includeWatermark, props.includePageText,
+    settings.wmAssets, settings.wmStyles, settings.figAssetsRev, layoutResult.value]))
 watch(liveKey, scheduleLive, { immediate: true })
 
 /* ---------- 弹层预览（清单行/全部连排 & 当前模板细看） ---------- */

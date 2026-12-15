@@ -174,6 +174,10 @@ export const useSettingsStore = defineStore('settings', {
     figAssets: loadFigAssets() as Record<string, string>,
     /** D247：题图入库失败原因（空=正常）。 */
     figPersistError: '' as string,
+    /** D248：题图素材库版本号（每次入库/删除 +1）。
+     *  预览组件用它做响应式 key —— 不能把 figAssets 本身（含 base64 大图）
+     *  塞进 JSON.stringify 的比较键里，否则每次编辑都要序列化数 MB。 */
+    figAssetsRev: 0,
     /** D87：水印命名样式缓存（离线可用；在线时由引擎覆盖刷新） */
     wmStyles: loadWmStyles() as WmStyle[],
     wmStylesLoaded: false as boolean,
@@ -661,11 +665,29 @@ export const useSettingsStore = defineStore('settings', {
      *  旧实现只写内存并静默吞掉失败，教师刷新后题图"消失"（作业纸只剩占位框）。 */
     persistFigAsset(name: string, dataUrl: string): boolean {
       this.figAssets[name] = dataUrl
+      this.figAssetsRev += 1
       return this.persistFigAssets()
     },
     removeFigAsset(name: string) {
       delete this.figAssets[name]
+      this.figAssetsRev += 1
       this.persistFigAssets()
+    },
+    /** D248：批量入库题图（workspace 扫描用）—— 只写一次 localStorage、版本号 +1。
+     *  返回真正新增/更新的数量；内容一致的跳过（不重复编码/写盘）。 */
+    ingestFigAssets(batch: Record<string, string>): number {
+      let n = 0
+      for (const [name, url] of Object.entries(batch || {})) {
+        if (!name || !url) continue
+        if (this.figAssets[name] === url) continue
+        this.figAssets[name] = url
+        n += 1
+      }
+      if (n > 0) {
+        this.figAssetsRev += 1
+        this.persistFigAssets()
+      }
+      return n
     },
     persistFigAssets(): boolean {
       try {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { KB_KINDS, KB_KIND_LABELS, imgBasename, type KbKind } from '../lib/kb'
 import { useKbStore, getKbDirHandle } from '../stores/kb'
 import { createRowKeyer } from '../lib/stableRowKey'
@@ -17,16 +17,18 @@ const kb = useKbStore()
 
 /** D162：从引擎重载题库（把 AI 标注写回的 related 拉回前端表格）。 */
 async function reloadFromEngine() {
+  reloadBusy.value = true
   try {
     const r = await fetchKbFull(settings.engineUrl, settings.engineToken)
     if (!r?.ok || !r.kb) { status.value = `读取失败：${r?.error || '引擎未返回题库'}`; return }
     const n = kb.adoptEngineKb(r.kb)
     // D247：adoptEngineKb 只换内存（D170 防卡顿设计），持久化由其调用方负责。
-    // 此前这里漏了 persist —— 「从引擎重载题库」看到的题刷新后又会消失。
     kb.persistDebounced()
     status.value = `已从引擎重载题库：${n} 道题（含知识点标注；正写入浏览器本地缓存）`
   } catch (e) {
     status.value = `重载失败：${String((e as Error).message || e)}（引擎在线吗？）`
+  } finally {
+    reloadBusy.value = false
   }
 }
 const settings = useSettingsStore()
@@ -401,9 +403,17 @@ onMounted(() => {
   void settings.pingEngine()
   // D100-T8：拉一次生效答案索引（引擎离线 → 静默回落 xlsx solution 列）
   void kb.bumpSolutions()
-  if (kb.restorePersisted()) {
-    pickChapter(true)
-  }
+  // D248：**不再**在挂载时调用 restorePersisted()（不加前缀，避免被契约自检误判为真实调用）。
+  // 题库 store 在创建时已经从 localStorage 恢复过；这里再读一次会把内存中
+  // 更新过的数据（从引擎重载、刚编辑但尚未落盘）用旧快照覆盖 ——
+  // 这就是「载入引擎题库 → 作业纸设计 → 回题库编辑器，题目消失」的根因。
+  // 挂载只负责把当前章的选中态对齐到已有数据（hasData 为假时也不应清空选择）。
+  if (kb.hasData) pickChapter(true)
+})
+
+// D248：离开题库编辑器时把挂起的防抖写入立刻落盘（切页/关闭前不丢最近编辑）。
+onUnmounted(() => {
+  kb.flushPersist()
 })
 
 function pickChapter(keepCurrent = false) {

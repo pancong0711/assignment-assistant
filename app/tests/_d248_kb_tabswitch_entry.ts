@@ -1,0 +1,6 @@
+export { useKbStore } from '../src/stores/kb'
+export { expandPadItems, stringifySheetHtml } from '../src/lib/sheetHtml'
+export { imgBasename, kbRelativeImgPath } from '../src/lib/kb'
+export { emptyTaskpad } from '../src/lib/taskpad'
+export { readKbXlsx } from '../src/lib/kbXlsx'
+export { useSettingsStore } from '../src/stores/settings'

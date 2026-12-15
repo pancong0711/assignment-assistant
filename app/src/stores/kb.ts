@@ -93,6 +93,10 @@ export const useKbStore = defineStore('kb', {
     /** 已连接的 kb 所在目录句柄名字（句柄本体存内存，不序列化） */
     fsDirName: '' as string,
     dirty: false,
+    /** D248：题库数据代际号。每次「整批换数据」（引擎重载 / 载入 xlsx / 载入示例 /
+     *  连接 workspace）自增；启动时异步的 workspace 扫描用它判断"读盘期间用户是否已
+     *  载入过更新数据"，避免慢速 FSA 读取完成后把引擎重载的题又覆盖回去。 */
+    dataRev: 0,
     /** D247：最近一次 localStorage 持久化失败的原因（空=正常）。
      *  教师反馈「加过题目刷新就没了」的直接成因：persist() 过去把配额超限
      *  静默吞掉，内存里改了但浏览器没记住 → 刷新回滚；而「从引擎重载题库」
@@ -164,11 +168,13 @@ export const useKbStore = defineStore('kb', {
       this.books = books
       this.origin = 'demo'
       this.dirty = true
+      this.dataRev += 1
     },
     clearAll() {
       this.books = emptyBooks()
       this.origin = 'none'
       this.dirty = false
+      this.dataRev += 1
       localStorage.removeItem(LS_KEY)
     },
     /** 读取教师选择的 xlsx 文件（File input 方式，Firefox/Safari 亦可） */
@@ -181,6 +187,7 @@ export const useKbStore = defineStore('kb', {
       this.books[kind] = book
       this.origin = 'file'
       this.dirty = true
+      this.dataRev += 1
       this.persist()
       return { ok: true, message: `已读入 ${kind}：${book.chapters.length} 个 sheet（章），共 ${book.chapters.reduce((n, c) => n + c.rows.length, 0)} 题。` }
     },
@@ -188,6 +195,7 @@ export const useKbStore = defineStore('kb', {
       this.books[kind] = await readKbXlsx(data, kind)
       this.origin = origin
       this.dirty = true
+      this.dataRev += 1
       this.persist()
     },
     /** D83-1：启动/刷新时恢复 workspace —— 恢复句柄 + 权限，成功后自动重扫 kb/*.xlsx 与 kb/fig。
@@ -202,7 +210,8 @@ export const useKbStore = defineStore('kb', {
         if (!ok) return { restored: false, needPermission: true, loaded: [] }
         setKbDirHandle(h)
         this.fsDirName = h.name
-        const r = await this.loadWorkspaceKbFiles(h)
+        // D248：启动时异步扫描——若期间用户已从引擎重载题库，不得用旧盘覆盖
+        const r = await this.loadWorkspaceKbFiles(h, { guard: true })
         return { restored: true, needPermission: false, loaded: r.loaded }
       } catch { return empty }
     },
@@ -229,9 +238,18 @@ export const useKbStore = defineStore('kb', {
       await this.loadWorkspaceKbFiles(dir)
       return true
     },
-    /** D82：从 workspace/kb 目录读取所有可识别的 xlsx（支持多个 xlsx）。 */
-    async loadWorkspaceKbFiles(dirHandle: FileSystemDirectoryHandle): Promise<{ ok: boolean; loaded: string[]; skipped: string[] }> {
-      const loaded: string[] = []
+    /** D82：从 workspace/kb 目录读取所有可识别的 xlsx（支持多个 xlsx）。
+     *  D248：
+     *   - `guard=true`（启动自动恢复用）：先全部读完再一次性应用；若读盘期间
+     *     `dataRev` 变了（用户已从引擎重载/载入过别的题库），**放弃覆盖**，
+     *     防止慢速 FSA 扫描把刚载入的题又冲掉；
+     *   - 题图批量入库 + 只落盘一次（旧实现每张图都序列化整个 figAssets 写
+     *     localStorage：O(n²) 且中途配额失败会留下半套素材）。 */
+    async loadWorkspaceKbFiles(
+      dirHandle: FileSystemDirectoryHandle,
+      opts: { guard?: boolean } = {},
+    ): Promise<{ ok: boolean; loaded: string[]; skipped: string[]; cancelled?: boolean }> {
+      const rev0 = this.dataRev
       const skipped: string[] = []
       let kbDir: FileSystemDirectoryHandle | null = null
       try { kbDir = await dirHandle.getDirectoryHandle('kb') } catch { kbDir = null }
@@ -253,14 +271,28 @@ export const useKbStore = defineStore('kb', {
         const be = /-example\.xlsx$/i.test(b.name) || /^example-/.test(b.name)
         return Number(ae) - Number(be)
       })
+      // 先读完全部 xlsx（await 期间可能发生引擎重载）
+      const parsed: Array<{ kind: KbKind; fname: string; book: KbBook }> = []
       for (const f of files) {
         const kind = kindFromXlsxName(f.name)
         if (!kind) continue
-        this.books[kind] = await readKbXlsx(f, kind)
-        loaded.push(`${kind}(${f.name})`)
+        try {
+          parsed.push({ kind, fname: f.name, book: await readKbXlsx(f, kind) })
+        } catch { skipped.push(f.name) }
       }
-      this.origin = loaded.length ? 'fs' : this.origin
-      if (loaded.length) this.persist()
+      const loaded: string[] = []
+      // 期间用户已手动载入（如「从引擎重载题库」）→ 保留用户的数据，不覆盖 xlsx；
+      // 但题图扫描仍要继续（引擎重载后的题目同样需要 figAssets 才能显示题图）。
+      const cancelled = Boolean(opts.guard && this.dataRev !== rev0)
+      if (!cancelled) {
+        for (const p of parsed) {
+          this.books[p.kind] = p.book
+          loaded.push(`${p.kind}(${p.fname})`)
+        }
+        if (loaded.length) this.dataRev += 1
+        this.origin = loaded.length ? 'fs' : this.origin
+        if (loaded.length) this.persist()
+      }
       // D82：自动扫描 kb/fig（或根 fig）图片 → settings.figAssets，用于缩略图/预览
       try {
         const figDirs: FileSystemDirectoryHandle[] = []
@@ -275,14 +307,17 @@ export const useKbStore = defineStore('kb', {
         if (figFiles.length) {
           const { useSettingsStore } = await import('./settings')
           const settings = useSettingsStore()
+          const batch: Record<string, string> = {}
           for (const f of figFiles) {
             if (f.size > 5 * 1024 * 1024) continue
-            try { settings.persistFigAsset(f.name, await fileToDataUrl(f)) } catch { /* skip */ }
+            try { batch[f.name] = await fileToDataUrl(f) } catch { /* skip */ }
           }
+          // D248：批量入库（内容一致自动跳过），只写一次 localStorage
+          settings.ingestFigAssets(batch)
           loaded.push(`fig×${figFiles.length}`)
         }
       } catch { /* 图库扫描失败不影响 xlsx 读取 */ }
-      return { ok: loaded.length > 0, loaded, skipped }
+      return { ok: loaded.length > 0, loaded, skipped, cancelled }
     },
     /** D82：示例数据导出为 <kind>-example.xlsx。 */
     downloadExample(kind: KbKind) {
@@ -379,6 +414,7 @@ export const useKbStore = defineStore('kb', {
       }
       this.savedAt = new Date().toISOString()
       this.dirty = false
+      this.dataRev += 1
       return total
     },
     /** D100-T6：从引擎拉全库生效答案索引（幂等；引擎离线 → 清空索引并回落 xlsx 列）。 */
@@ -514,13 +550,30 @@ export const useKbStore = defineStore('kb', {
         try { this.persist() } catch { /* 配额/隐私模式：忽略 */ }
       }, delayMs)
     },
-    restorePersisted(): boolean {
+    /** D248：立刻落盘挂起的防抖写入（离开题库编辑器/切页时调用，避免刷新丢刚才的改动）。 */
+    flushPersist() {
+      type T = ReturnType<typeof setTimeout>
+      const g = globalThis as unknown as { __kbPersistTimer?: T }
+      if (g.__kbPersistTimer) {
+        clearTimeout(g.__kbPersistTimer)
+        g.__kbPersistTimer = undefined
+      }
+      this.persist()
+    },
+    /** 从 localStorage 恢复题库。
+     *  D248：**默认只在内存为空时恢复**（force=true 才允许覆盖）。
+     *  旧实现无条件 `this.books = books` —— 题库编辑器每次切回来（组件重挂载）都会
+     *  用它覆盖内存，导致「从引擎重载题库」后切到作业纸设计再切回来，刚载入的题
+     *  全被旧快照冲掉（防抖窗口内、或配额写失败时必然复现）。 */
+    restorePersisted(force = false): boolean {
+      if (!force && this.hasData) return false
       const raw = localStorage.getItem(LS_KEY)
       if (!raw) return false
       const books = fromPersisted(raw)
       if (!books) return false
       this.books = books
       this.origin = 'file'
+      this.dataRev += 1
       return this.hasData
     },
   },
